@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, List, Optional, Sequence
 
+from .config import generate_completion, load_config
 from .constants import (
     DEFAULT_LEASE_DURATION,
     DEFAULT_PRIORITY,
@@ -636,6 +637,15 @@ def _cmd_git_link(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+def _cmd_completion(args: argparse.Namespace) -> int:
+    script = generate_completion(args.shell, get_manifest())
+    if args.json:
+        emit_json(success_response({"shell": args.shell, "script": script}))
+    else:
+        sys.stdout.write(script)
+    return EXIT_SUCCESS
+
+
 def _add_global_options(parser: argparse.ArgumentParser, suppress_defaults: bool) -> None:
     default_none = argparse.SUPPRESS if suppress_defaults else None
     default_false = argparse.SUPPRESS if suppress_defaults else False
@@ -1116,6 +1126,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_git_link.add_argument("ticket_key", help="Ticket key")
     p_git_link.set_defaults(func=_cmd_git_link)
 
+    p_comp = subparsers.add_parser(
+        "completion",
+        parents=[sub_common],
+        help="Generate shell completion script",
+        description="Output bash, zsh, or fish completion script derived from manifest.",
+    )
+    p_comp.add_argument("shell", choices=("bash", "zsh", "fish"), help="Target shell")
+    p_comp.set_defaults(func=_cmd_completion)
+
     return parser
 
 
@@ -1139,6 +1158,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 hint="Run: ticket --help or ticket manifest --json",
                 retryable=False,
             )
+        # Apply optional .tickets/config.json defaults only when CLI options were omitted.
+        if handler not in (_cmd_completion, _cmd_manifest):
+            cfg = load_config()
+            if getattr(args, "actor", None) is None and isinstance(cfg.get("actor"), str):
+                args.actor = cfg["actor"]
+            if hasattr(args, "agent") and getattr(args, "agent", None) is None and isinstance(cfg.get("agent"), str):
+                args.agent = cfg["agent"]
         return int(handler(args))
     except TicketError as exc:
         if json_mode:

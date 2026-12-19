@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Union
 
+from .config import load_config
 from .constants import (
     BUSY_TIMEOUT_MS,
     DB_ENV_VAR,
@@ -111,13 +112,18 @@ SCHEMA_V1_STATEMENTS = (
 
 
 def resolve_db_path(cli_path: Optional[PathLike] = None) -> Path:
-    """Resolve SQLite database path: --db > TICKET_DB > existing default > default."""
+    """Resolve SQLite database path: --db > TICKET_DB > config.json > existing default > default."""
     if cli_path is not None and str(cli_path).strip():
         return Path(cli_path)
 
     env_path = os.environ.get(DB_ENV_VAR)
     if env_path is not None and env_path.strip():
         return Path(env_path)
+
+    cfg = load_config()
+    cfg_db = cfg.get("db")
+    if isinstance(cfg_db, str) and cfg_db.strip():
+        return Path(cfg_db)
 
     default_path = Path(DEFAULT_DB_PATH)
     if default_path.exists():

@@ -41,6 +41,7 @@ EXPECTED_COMMANDS = {
     "report",
     "meta",
     "git-link",
+    "completion",
 }
 
 

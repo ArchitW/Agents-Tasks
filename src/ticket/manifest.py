@@ -1422,6 +1422,27 @@ COMMAND_SPECS: List[Dict[str, Any]] = [
         ],
         "exit_codes": [0, 2, 3, 5],
     },
+    {
+        "name": "completion",
+        "summary": "Generate shell completion script",
+        "usage": "ticket completion <bash|zsh|fish> [options]",
+        "category": "system",
+        "requires_database": False,
+        "supports_json": True,
+        "arguments": [
+            {"name": "shell", "type": "string", "required": True, "description": "bash, zsh, or fish"}
+        ],
+        "options": [_opt_json()],
+        "examples": ["ticket completion bash", "ticket completion zsh", "ticket completion fish"],
+        "success_response": {
+            "top_level_fields": ["ok", "shell", "script"],
+            "description": "Outputs shell completion script text or JSON envelope",
+        },
+        "errors": [
+            {"code": "validation_error", "exit_code": 2, "description": "Unsupported shell"},
+        ],
+        "exit_codes": [0, 2],
+    },
 ]
 
 EXIT_CODE_SPECS: Dict[str, Dict[str, str]] = {
@@ -1564,7 +1585,7 @@ CAPABILITIES: Dict[str, bool] = {
     "labels": True,
     "mcp_core": False,
     "mcp_adapter_available": True,
-    "http_api": False,
+    "http_api": True,
     "web_ui": False,
 }
 
