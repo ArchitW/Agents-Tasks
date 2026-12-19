@@ -37,6 +37,10 @@ EXPECTED_COMMANDS = {
     "heartbeat",
     "label",
     "artifact",
+    "search",
+    "report",
+    "meta",
+    "git-link",
 }
 
 
