@@ -22,9 +22,11 @@ from .constants import (
     EVENT_TICKET_STATUS_CHANGED,
     EVENT_TICKET_TYPE_CHANGED,
     EVENT_TICKET_UPDATED,
+    LINK_TYPES,
     PRIORITIES,
     REOPEN_STATUSES,
     RESOLVED_STATUSES,
+    SCHEMA_VERSION,
     STATUSES,
     TICKET_TYPES,
     TREE_DIRECTIONS,
@@ -34,6 +36,7 @@ from .errors import (
     BlockedError,
     ConflictError,
     CycleDetectedError,
+    DatabaseError,
     DuplicateDependencyError,
     InvalidActorError,
     NotFoundError,
@@ -667,3 +670,184 @@ class TicketService:
             "direction": direction,
             "nodes": [root_node],
         }
+
+    def export_data(self) -> Dict[str, Any]:
+        """Export a portable JSON-serializable snapshot of the database."""
+        snapshot = self.repo.export_snapshot()
+        return {
+            "format_version": 1,
+            "schema_version": SCHEMA_VERSION,
+            "exported_at": utc_now(),
+            **snapshot,
+        }
+
+    def import_data(self, snapshot: Any) -> Dict[str, Any]:
+        """Validate and atomically import a portable JSON snapshot."""
+        if not isinstance(snapshot, dict):
+            raise ValidationError("Import payload must be a JSON object.", retryable=False)
+
+        fmt_version = snapshot.get("format_version")
+        if fmt_version != 1:
+            raise ValidationError(
+                f"Unsupported export format_version: {fmt_version}",
+                allowed_values=[1],
+                retryable=False,
+            )
+
+        tickets = snapshot.get("tickets")
+        comments = snapshot.get("comments", [])
+        events = snapshot.get("events", [])
+        dependencies = snapshot.get("dependencies", [])
+
+        for field_name, field_value in (
+            ("tickets", tickets),
+            ("comments", comments),
+            ("events", events),
+            ("dependencies", dependencies),
+        ):
+            if not isinstance(field_value, list):
+                raise ValidationError(
+                    f"Import field '{field_name}' must be a list.",
+                    retryable=False,
+                )
+
+        seen_keys: Set[str] = set()
+        now = utc_now()
+        normalized_tickets: List[Dict[str, Any]] = []
+        for idx, item in enumerate(tickets):
+            if not isinstance(item, dict):
+                raise ValidationError(f"Ticket entry {idx} must be an object.", retryable=False)
+            key = require_non_empty(item.get("key"), f"tickets[{idx}].key")
+            if key in seen_keys:
+                raise ValidationError(f"Duplicate ticket key in import file: {key}", retryable=False)
+            if self.repo.get_ticket_by_key(key) is not None:
+                raise ConflictError(
+                    f"Ticket key already exists in database: {key}",
+                    retryable=False,
+                )
+            seen_keys.add(key)
+
+            title = require_non_empty(item.get("title"), f"tickets[{idx}].title")
+            status = item.get("status", DEFAULT_STATUS)
+            priority = item.get("priority", DEFAULT_PRIORITY)
+            ticket_type = item.get("type", DEFAULT_TYPE)
+            validate_enum(status, STATUSES, "status")
+            validate_enum(priority, PRIORITIES, "priority")
+            validate_enum(ticket_type, TICKET_TYPES, "type")
+            normalized_tickets.append(
+                {
+                    "key": key,
+                    "title": title,
+                    "description": item.get("description"),
+                    "status": status,
+                    "priority": priority,
+                    "type": ticket_type,
+                    "assignee": item.get("assignee"),
+                    "resolution": item.get("resolution"),
+                    "created_at": item.get("created_at") or now,
+                    "updated_at": item.get("updated_at") or item.get("created_at") or now,
+                    "closed_at": item.get("closed_at"),
+                }
+            )
+
+        normalized_comments: List[Dict[str, Any]] = []
+        for idx, comment in enumerate(comments):
+            if not isinstance(comment, dict):
+                raise ValidationError(f"Comment entry {idx} must be an object.", retryable=False)
+            tkey = require_non_empty(comment.get("ticket_key"), f"comments[{idx}].ticket_key")
+            if tkey not in seen_keys:
+                raise ValidationError(f"Comment references missing ticket key: {tkey}", retryable=False)
+            body = require_non_empty(comment.get("body"), f"comments[{idx}].body")
+            normalized_comments.append(
+                {
+                    "ticket_key": tkey,
+                    "author": comment.get("author"),
+                    "body": body,
+                    "created_at": comment.get("created_at") or now,
+                }
+            )
+
+        normalized_events: List[Dict[str, Any]] = []
+        for idx, event in enumerate(events):
+            if not isinstance(event, dict):
+                raise ValidationError(f"Event entry {idx} must be an object.", retryable=False)
+            tkey = event.get("ticket_key")
+            if tkey is not None and tkey not in seen_keys:
+                raise ValidationError(f"Event references missing ticket key: {tkey}", retryable=False)
+            etype = require_non_empty(event.get("event_type"), f"events[{idx}].event_type")
+            normalized_events.append(
+                {
+                    "ticket_key": tkey,
+                    "actor": event.get("actor"),
+                    "event_type": etype,
+                    "old_value": event.get("old_value"),
+                    "new_value": event.get("new_value"),
+                    "metadata": event.get("metadata"),
+                    "created_at": event.get("created_at") or now,
+                }
+            )
+
+        normalized_deps: List[Dict[str, Any]] = []
+        seen_edges: Set[Tuple[str, str, str]] = set()
+        adjacency: Dict[str, List[str]] = {}
+        for idx, dep in enumerate(dependencies):
+            if not isinstance(dep, dict):
+                raise ValidationError(f"Dependency entry {idx} must be an object.", retryable=False)
+            src = require_non_empty(dep.get("source"), f"dependencies[{idx}].source")
+            dst = require_non_empty(dep.get("target"), f"dependencies[{idx}].target")
+            ltype = dep.get("type", "blocks")
+            validate_enum(ltype, LINK_TYPES, "link_type")
+            if src not in seen_keys or dst not in seen_keys:
+                raise ValidationError(
+                    f"Dependency references missing ticket key: {src} -> {dst}",
+                    retryable=False,
+                )
+            if src == dst:
+                raise ValidationError("A ticket cannot block itself.", retryable=False)
+            edge = (src, dst, ltype)
+            if edge in seen_edges:
+                raise DuplicateDependencyError(
+                    f"Duplicate dependency in import file: {src} blocks {dst}.",
+                    retryable=False,
+                )
+            # Detect cycles within imported graph
+            stack = [dst]
+            visited_nodes: Set[str] = set()
+            while stack:
+                curr = stack.pop()
+                if curr == src:
+                    raise CycleDetectedError(
+                        "Import payload contains a dependency cycle.",
+                        source=src,
+                        target=dst,
+                        retryable=False,
+                    )
+                if curr in visited_nodes:
+                    continue
+                visited_nodes.add(curr)
+                stack.extend(adjacency.get(curr, ()))
+
+            seen_edges.add(edge)
+            adjacency.setdefault(src, []).append(dst)
+            normalized_deps.append(
+                {
+                    "source": src,
+                    "target": dst,
+                    "type": ltype,
+                    "note": dep.get("note"),
+                    "created_at": dep.get("created_at") or now,
+                    "created_by": dep.get("created_by"),
+                }
+            )
+
+        try:
+            counts = self.repo.import_snapshot(
+                normalized_tickets,
+                normalized_comments,
+                normalized_events,
+                normalized_deps,
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DatabaseError(f"Import violated database constraint: {exc}") from exc
+
+        return {"imported": counts}

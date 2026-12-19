@@ -32,6 +32,8 @@ EXPECTED_COMMANDS = {
     "blocked",
     "tree",
     "history",
+    "export",
+    "import",
 }
 
 
@@ -184,6 +186,17 @@ class TestJSONContract(unittest.TestCase):
         code, reo = run_json("reopen", "T-1", "--status", "ready", "--db", self.db, cwd=self.workdir)
         self.assertEqual(code, 0)
         self.assertIn("ticket", reo)
+
+        export_file = self.workdir / "export.json"
+        code, exp = run_json("export", "--output", str(export_file), "--db", self.db, cwd=self.workdir)
+        self.assertEqual(code, 0)
+        self.assertIn("counts", exp)
+
+        fresh_db = str(self.workdir / "fresh.db")
+        run_json("init", "--db", fresh_db, cwd=self.workdir)
+        code, imp = run_json("import", str(export_file), "--db", fresh_db, cwd=self.workdir)
+        self.assertEqual(code, 0)
+        self.assertIn("imported", imp)
 
     def test_error_envelope_shape(self) -> None:
         code, err = run_json("show", "T-404", "--db", self.db, cwd=self.workdir)
