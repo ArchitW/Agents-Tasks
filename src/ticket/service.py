@@ -1068,3 +1068,32 @@ class TicketService:
             raise DatabaseError(f"Import violated database constraint: {exc}") from exc
 
         return {"imported": counts}
+
+    def search_tickets(self, query: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Search tickets across title, description, and comments."""
+        clean_query = require_non_empty(query, "query")
+        if limit is not None and limit < 0:
+            raise ValidationError("limit must be non-negative.", retryable=False)
+        return self.repo.search_tickets(clean_query, limit=limit)
+
+    def report(self) -> Dict[str, Any]:
+        """Return aggregate summary counts across the ticket database."""
+        return {"report": self.repo.get_report_counts()}
+
+    def set_meta(self, key: str, value: str) -> Dict[str, Any]:
+        """Set a project metadata key-value entry."""
+        clean_key = require_non_empty(key, "key")
+        self.repo.set_meta(clean_key, str(value))
+        return {"meta": {clean_key: str(value)}}
+
+    def get_meta(self, key: str) -> Dict[str, Any]:
+        """Get a project metadata value or raise NotFoundError."""
+        clean_key = require_non_empty(key, "key")
+        value = self.repo.get_meta(clean_key)
+        if value is None:
+            raise NotFoundError(f"Metadata key '{clean_key}' not found.", retryable=False)
+        return {"key": clean_key, "value": value}
+
+    def list_meta(self) -> Dict[str, Any]:
+        """List all project metadata entries."""
+        return {"meta": self.repo.list_meta()}

@@ -987,3 +987,131 @@ class TicketRepository:
             "labels": label_count,
             "artifacts": len(artifacts),
         }
+
+    def search_tickets(self, query: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Case-insensitive escaped LIKE search across title, description, and comments."""
+        escaped = (
+            query.lower()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
+        params: List[Any] = [pattern, pattern, pattern]
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = "LIMIT ?"
+            params.append(limit)
+        rows = self.conn.execute(
+            f"""
+            SELECT DISTINCT t.*,
+                   (
+                       SELECT COUNT(*)
+                       FROM ticket_links l
+                       JOIN tickets b ON b.id = l.source_ticket_id
+                       WHERE l.target_ticket_id = t.id
+                         AND l.link_type = 'blocks'
+                         AND b.status NOT IN ({_RESOLVED_SQL})
+                   ) AS unresolved_blocker_count
+            FROM tickets t
+            LEFT JOIN comments c ON c.ticket_id = t.id
+            WHERE LOWER(t.title) LIKE ? ESCAPE '\\'
+               OR LOWER(COALESCE(t.description, '')) LIKE ? ESCAPE '\\'
+               OR LOWER(COALESCE(c.body, '')) LIKE ? ESCAPE '\\'
+            ORDER BY {PRIORITY_ORDER_SQL}, t.created_at ASC, t.id ASC
+            {limit_sql}
+            """,
+            tuple(params),
+        ).fetchall()
+        return [_format_ticket_row(row) for row in rows if row is not None]
+
+    def get_report_counts(self) -> Dict[str, Any]:
+        """Compute aggregate ticket counts by status, priority, type, labels, and claims."""
+        total = int(self.conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0])
+        by_status = {
+            row["status"]: int(row["cnt"])
+            for row in self.conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM tickets GROUP BY status ORDER BY status"
+            ).fetchall()
+        }
+        by_priority = {
+            row["priority"]: int(row["cnt"])
+            for row in self.conn.execute(
+                "SELECT priority, COUNT(*) AS cnt FROM tickets GROUP BY priority ORDER BY priority"
+            ).fetchall()
+        }
+        by_type = {
+            row["type"]: int(row["cnt"])
+            for row in self.conn.execute(
+                "SELECT type, COUNT(*) AS cnt FROM tickets GROUP BY type ORDER BY type"
+            ).fetchall()
+        }
+        by_label = {
+            row["name"]: int(row["cnt"])
+            for row in self.conn.execute(
+                """
+                SELECT lb.name, COUNT(*) AS cnt
+                FROM ticket_labels tl
+                JOIN labels lb ON lb.id = tl.label_id
+                GROUP BY lb.name
+                ORDER BY lb.name
+                """
+            ).fetchall()
+        }
+        blocked_count = int(
+            self.conn.execute(
+                f"""
+                SELECT COUNT(DISTINCT l.target_ticket_id)
+                FROM ticket_links l
+                JOIN tickets b ON b.id = l.source_ticket_id
+                WHERE l.link_type = 'blocks'
+                  AND b.status NOT IN ({_RESOLVED_SQL})
+                """
+            ).fetchone()[0]
+        )
+        claimed_count = int(
+            self.conn.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM tickets
+                WHERE assignee IS NOT NULL
+                  AND status NOT IN ({_RESOLVED_SQL})
+                """
+            ).fetchone()[0]
+        )
+        return {
+            "total": total,
+            "blocked": blocked_count,
+            "active_claims": claimed_count,
+            "by_status": by_status,
+            "by_priority": by_priority,
+            "by_type": by_type,
+            "by_label": by_label,
+        }
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Persist a project metadata key inside schema_meta under meta.<key>."""
+        meta_key = f"meta.{key}"
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+                    (meta_key, value),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"Failed to set metadata: {exc}") from exc
+
+    def get_meta(self, key: str) -> Optional[str]:
+        """Read a project metadata value from schema_meta."""
+        row = self.conn.execute(
+            "SELECT value FROM schema_meta WHERE key = ?",
+            (f"meta.{key}",),
+        ).fetchone()
+        return None if row is None else str(row["value"])
+
+    def list_meta(self) -> Dict[str, str]:
+        """List all project metadata entries stored under meta.*."""
+        rows = self.conn.execute(
+            "SELECT key, value FROM schema_meta WHERE key LIKE 'meta.%' ORDER BY key ASC"
+        ).fetchall()
+        return {str(row["key"])[5:]: str(row["value"]) for row in rows}

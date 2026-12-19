@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -32,11 +33,15 @@ from .errors import DatabaseNotInitializedError, TicketError, ValidationError
 from .formatting import (
     format_blocked,
     format_blockers,
+    format_export_markdown,
     format_history,
     format_next_explanation,
+    format_report,
     format_ticket_detail,
     format_ticket_list,
     format_tree,
+    format_tree_dot,
+    format_tree_mermaid,
 )
 from .manifest import get_manifest
 from .output import (
@@ -303,6 +308,7 @@ def _cmd_next(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+
 def _cmd_claim(args: argparse.Namespace) -> int:
     with _open_service(args) as service:
         ticket = service.claim_ticket(
@@ -406,10 +412,17 @@ def _cmd_blocked(args: argparse.Namespace) -> int:
 def _cmd_tree(args: argparse.Namespace) -> int:
     with _open_service(args) as service:
         data = service.tree(args.ticket_key, direction=args.direction)
+    fmt = getattr(args, "format", "text")
+    if fmt == "dot":
+        text = format_tree_dot(data)
+    elif fmt == "mermaid":
+        text = format_tree_mermaid(data)
+    else:
+        text = format_tree(data)
     emit(
         success_response(data),
         json_mode=args.json,
-        text=format_tree(data),
+        text=text,
     )
     return EXIT_SUCCESS
 
@@ -429,11 +442,18 @@ def _cmd_export(args: argparse.Namespace) -> int:
     with _open_service(args) as service:
         snapshot = service.export_data()
 
+    fmt = getattr(args, "format", "json")
+    rendered = (
+        format_export_markdown(snapshot)
+        if fmt == "markdown"
+        else json_dumps(snapshot) + "\n"
+    )
+
     if args.output is not None:
         out_path = Path(args.output)
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json_dumps(snapshot) + "\n", encoding="utf-8")
+            out_path.write_text(rendered, encoding="utf-8")
         except OSError as exc:
             raise ValidationError(
                 f"Could not write export file '{args.output}': {exc}",
@@ -444,12 +464,15 @@ def _cmd_export(args: argparse.Namespace) -> int:
             "comments": len(snapshot["comments"]),
             "events": len(snapshot["events"]),
             "dependencies": len(snapshot["dependencies"]),
+            "artifacts": len(snapshot.get("artifacts", [])),
         }
         emit(
-            success_response({"output": str(out_path), "counts": counts}),
+            success_response({"output": str(out_path), "format": fmt, "counts": counts}),
             json_mode=args.json,
-            text=f"Exported {counts['tickets']} tickets to {out_path}",
+            text=f"Exported {counts['tickets']} tickets ({fmt}) to {out_path}",
         )
+    elif fmt == "markdown" and not args.json:
+        sys.stdout.write(rendered)
     else:
         emit(success_response(snapshot), json_mode=True)
     return EXIT_SUCCESS
@@ -502,6 +525,7 @@ def _cmd_label(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+
 def _cmd_artifact(args: argparse.Namespace) -> int:
     with _open_service(args) as service:
         if args.artifact_action == "add":
@@ -528,6 +552,87 @@ def _cmd_artifact(args: argparse.Namespace) -> int:
                     f"#{a['id']} {a.get('path') or '-'}" for a in data["artifacts"]
                 )
     emit(success_response(data), json_mode=args.json, text=text)
+    return EXIT_SUCCESS
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    with _open_service(args) as service:
+        tickets = service.search_tickets(args.query, limit=args.limit)
+    emit(
+        success_response({"query": args.query, "tickets": tickets}),
+        json_mode=args.json,
+        text=format_ticket_list(tickets),
+    )
+    return EXIT_SUCCESS
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    with _open_service(args) as service:
+        data = service.report()
+    emit(
+        success_response(data),
+        json_mode=args.json,
+        text=format_report(data["report"]),
+    )
+    return EXIT_SUCCESS
+
+
+def _cmd_meta(args: argparse.Namespace) -> int:
+    with _open_service(args) as service:
+        if args.meta_action == "set":
+            data = service.set_meta(args.key, args.value)
+            text = f"Set {args.key}={args.value}"
+        elif args.meta_action == "get":
+            data = service.get_meta(args.key)
+            text = data["value"]
+        else:
+            data = service.list_meta()
+            if not data["meta"]:
+                text = "No project metadata."
+            else:
+                text = "\n".join(f"{k}={v}" for k, v in data["meta"].items())
+    emit(success_response(data), json_mode=args.json, text=text)
+    return EXIT_SUCCESS
+
+
+def _run_git(cmd: Sequence[str]) -> str:
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise ValidationError(f"Could not execute git: {exc}", retryable=False) from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip() or "not a git repository"
+        raise ValidationError(f"Git command failed: {detail}", retryable=False)
+    return proc.stdout.strip()
+
+
+def _cmd_git_link(args: argparse.Namespace) -> int:
+    branch = _run_git(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    commit = _run_git(["git", "rev-parse", "--short", "HEAD"])
+    ref_value = f"{branch}@{commit}"
+    with _open_service(args) as service:
+        artifact = service.add_artifact(
+            ticket_key=args.ticket_key,
+            path=f"git://{ref_value}",
+            kind="git",
+            description=f"branch={branch} commit={commit}",
+            actor=args.actor,
+        )
+    payload = {
+        "ticket": {"key": artifact["ticket_key"]},
+        "git": {"branch": branch, "commit": commit},
+        "artifact": artifact,
+    }
+    emit(
+        success_response(payload),
+        json_mode=args.json,
+        text=f"Linked {artifact['ticket_key']} to git {ref_value}",
+    )
     return EXIT_SUCCESS
 
 
@@ -873,6 +978,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TREE_DIRECTION,
         help="Traversal direction (blocked|blockers)",
     )
+    p_tree.add_argument(
+        "--format",
+        choices=("text", "dot", "mermaid"),
+        default="text",
+        help="Output format for non-JSON mode (text|dot|mermaid)",
+    )
     p_tree.set_defaults(func=_cmd_tree)
 
     p_history = subparsers.add_parser(
@@ -893,7 +1004,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument(
         "--output",
         default=None,
-        help="Write export JSON to file path instead of stdout",
+        help="Write export to file path instead of stdout",
+    )
+    p_export.add_argument(
+        "--format",
+        choices=("json", "markdown"),
+        default="json",
+        help="Export format (json|markdown)",
     )
     p_export.set_defaults(func=_cmd_export)
 
@@ -951,6 +1068,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_art_rem.add_argument("ticket_key", help="Ticket key")
     p_art_rem.add_argument("artifact_id", type=int, help="Artifact ID")
     p_artifact.set_defaults(func=_cmd_artifact)
+
+    p_search = subparsers.add_parser(
+        "search",
+        parents=[sub_common],
+        help="Search tickets and comments",
+        description="Case-insensitive search across ticket titles, descriptions, and comments.",
+    )
+    p_search.add_argument("query", help="Search text")
+    p_search.add_argument("--limit", type=int, default=None, help="Maximum results")
+    p_search.set_defaults(func=_cmd_search)
+
+    p_report = subparsers.add_parser(
+        "report",
+        parents=[sub_common],
+        help="Show summary counts report",
+        description="Display counts by status, priority, type, label, blocked, and claims.",
+    )
+    p_report.set_defaults(func=_cmd_report)
+
+    p_meta = subparsers.add_parser(
+        "meta",
+        parents=[sub_common],
+        help="Manage project metadata",
+        description="Set, get, or list project metadata key-value pairs.",
+    )
+    meta_sub = p_meta.add_subparsers(
+        dest="meta_action",
+        required=True,
+        metavar="<action>",
+        parser_class=_TicketArgumentParser,
+    )
+    p_meta_set = meta_sub.add_parser("set", parents=[sub_common], help="Set metadata key")
+    p_meta_set.add_argument("key", help="Metadata key")
+    p_meta_set.add_argument("value", help="Metadata value")
+    p_meta_get = meta_sub.add_parser("get", parents=[sub_common], help="Get metadata key")
+    p_meta_get.add_argument("key", help="Metadata key")
+    meta_sub.add_parser("list", parents=[sub_common], help="List metadata entries")
+    p_meta.set_defaults(func=_cmd_meta)
+
+    p_git_link = subparsers.add_parser(
+        "git-link",
+        parents=[sub_common],
+        help="Attach current Git branch and commit to a ticket",
+        description="Records current Git branch@short-sha as an artifact on ticket_key.",
+    )
+    p_git_link.add_argument("ticket_key", help="Ticket key")
+    p_git_link.set_defaults(func=_cmd_git_link)
 
     return parser
 

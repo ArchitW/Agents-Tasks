@@ -181,3 +181,128 @@ def format_next_explanation(explanation: Dict[str, int]) -> str:
         f"assigned to others: {explanation.get('assigned_to_other', 0)}); "
         f"non-ready open tickets: {explanation.get('not_ready_open', 0)}."
     )
+
+
+def format_tree_dot(data: Dict[str, Any]) -> str:
+    """Render dependency tree as Graphviz DOT directed graph."""
+    lines = ["digraph tickets {"]
+    seen_nodes: Dict[str, str] = {}
+    edges: List[str] = []
+
+    def walk(node: Dict[str, Any]) -> None:
+        key = str(node["key"])
+        if key not in seen_nodes:
+            label = f"{key}: {node['title']} [{node['status']}]".replace('"', '\\"')
+            seen_nodes[key] = label
+        for child in node.get("children", []):
+            child_key = str(child["key"])
+            if child_key not in seen_nodes:
+                clabel = f"{child_key}: {child['title']} [{child['status']}]".replace('"', '\\"')
+                seen_nodes[child_key] = clabel
+            if data.get("direction") == "blockers":
+                edges.append(f'  "{child_key}" -> "{key}";')
+            else:
+                edges.append(f'  "{key}" -> "{child_key}";')
+            walk(child)
+
+    for root in data.get("nodes", []):
+        walk(root)
+    for key, label in seen_nodes.items():
+        lines.append(f'  "{key}" [label="{label}"];')
+    lines.extend(edges)
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def format_tree_mermaid(data: Dict[str, Any]) -> str:
+    """Render dependency tree as a Mermaid flowchart."""
+    lines = ["flowchart TD"]
+    seen_nodes: Dict[str, str] = {}
+    edges: List[str] = []
+
+    def node_id(key: str) -> str:
+        return key.replace("-", "_")
+
+    def walk(node: Dict[str, Any]) -> None:
+        key = str(node["key"])
+        if key not in seen_nodes:
+            label = f"{key} {node['title']} [{node['status']}]".replace('"', "'")
+            seen_nodes[key] = f'  {node_id(key)}["{label}"]'
+        for child in node.get("children", []):
+            child_key = str(child["key"])
+            if child_key not in seen_nodes:
+                clabel = f"{child_key} {child['title']} [{child['status']}]".replace('"', "'")
+                seen_nodes[child_key] = f'  {node_id(child_key)}["{clabel}"]'
+            if data.get("direction") == "blockers":
+                edges.append(f"  {node_id(child_key)} --> {node_id(key)}")
+            else:
+                edges.append(f"  {node_id(key)} --> {node_id(child_key)}")
+            walk(child)
+
+    for root in data.get("nodes", []):
+        walk(root)
+    lines.extend(seen_nodes.values())
+    lines.extend(edges)
+    return "\n".join(lines)
+
+
+def format_export_markdown(snapshot: Dict[str, Any]) -> str:
+    """Render exported snapshot as a readable Markdown document."""
+    lines = [
+        "# Tickets Export",
+        "",
+        f"- Exported: `{snapshot.get('exported_at', '')}`",
+        f"- Schema version: `{snapshot.get('schema_version', '')}`",
+        f"- Tickets: `{len(snapshot.get('tickets', []))}`",
+        "",
+    ]
+    comments_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    for cmt in snapshot.get("comments", []):
+        comments_by_key.setdefault(cmt["ticket_key"], []).append(cmt)
+    deps_by_target: Dict[str, List[str]] = {}
+    for dep in snapshot.get("dependencies", []):
+        deps_by_target.setdefault(dep["target"], []).append(dep["source"])
+
+    for t in snapshot.get("tickets", []):
+        lines.append(f"## {t['key']}: {t['title']}")
+        lines.append("")
+        lines.append(
+            f"- Status: `{t['status']}` | Priority: `{t['priority']}` | "
+            f"Type: `{t['type']}` | Assignee: `{t.get('assignee') or '-'}`"
+        )
+        if t.get("labels"):
+            lines.append(f"- Labels: {', '.join(f'`{lb}`' for lb in t['labels'])}")
+        blockers = deps_by_target.get(t["key"], [])
+        if blockers:
+            lines.append(f"- Blockers: {', '.join(blockers)}")
+        if t.get("description"):
+            lines.append("")
+            lines.append(t["description"])
+        cmts = comments_by_key.get(t["key"], [])
+        if cmts:
+            lines.append("")
+            lines.append("### Comments")
+            for c in cmts:
+                lines.append(f"- **{c.get('author') or 'unknown'}** ({c['created_at']}): {c['body']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_report(report: Dict[str, Any]) -> str:
+    """Format aggregate summary report counts as plain text."""
+    lines = [
+        f"Total tickets: {report.get('total', 0)}",
+        f"Blocked tickets: {report.get('blocked', 0)}",
+        f"Active claims: {report.get('active_claims', 0)}",
+    ]
+    for label, key in (
+        ("By status", "by_status"),
+        ("By priority", "by_priority"),
+        ("By type", "by_type"),
+        ("By label", "by_label"),
+    ):
+        bucket = report.get(key, {})
+        if bucket:
+            summary = ", ".join(f"{k}={v}" for k, v in bucket.items())
+            lines.append(f"{label}: {summary}")
+    return "\n".join(lines)
