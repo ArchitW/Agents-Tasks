@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.8", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12"]
 
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +20,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package
-        run: python -m pip install --no-build-isolation --no-deps .
+        run: python -m pip install --no-deps .
 
       - name: Run unittest suite against installed package
         run: python -m unittest discover -s tests -v
@@ -29,16 +29,15 @@ jobs:
         run: |
           python -c "
           import ast, pathlib, sys
-          stdlib = sys.stdlib_module_names if hasattr(sys, 'stdlib_module_names') else None
-          if stdlib is not None:
-              for p in sorted(pathlib.Path('src/ticket').glob('*.py')):
-                  tree = ast.parse(p.read_text(encoding='utf-8'))
-                  for node in ast.walk(tree):
-                      if isinstance(node, ast.Import):
-                          for a in node.names:
-                              assert a.name.split('.')[0] in stdlib, (p, a.name)
-                      elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                          assert node.module.split('.')[0] in stdlib, (p, node.module)
+          stdlib = sys.stdlib_module_names
+          for p in sorted(pathlib.Path('src/ticket').glob('*.py')):
+              tree = ast.parse(p.read_text(encoding='utf-8'))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for a in node.names:
+                          assert a.name.split('.')[0] in stdlib, (p, a.name)
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      assert node.module.split('.')[0] in stdlib, (p, node.module)
           "
 
       - name: Smoke test installed CLI script
