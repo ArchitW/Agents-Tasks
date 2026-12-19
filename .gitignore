@@ -1,0 +1,13 @@
+
+/docs
+/.context
+/.ai
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.tickets/
+PROMPT-INDEX.md
+PROMPT-ROUTING.md
+AGENTS.md
