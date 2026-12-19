@@ -136,7 +136,25 @@ An optional, dependency-free stdio JSON-RPC 2.0 MCP server is provided at `ticke
 python3 ticket_mcp.py --db .tickets/tickets.db
 ```
 
-Supported JSON-RPC methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call` (18 namespaced tools: `ticket_version`, `ticket_manifest`, `ticket_create`, `ticket_list`, `ticket_show`, `ticket_update`, `ticket_comment`, `ticket_close`, `ticket_reopen`, `ticket_next`, `ticket_claim`, `ticket_release`, `ticket_block`, `ticket_unblock`, `ticket_blockers`, `ticket_blocked`, `ticket_tree`, `ticket_history`). Tools only — MCP resources and prompts are deferred to v2.0.
+Supported JSON-RPC methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` (18 namespaced tools: `ticket_version`, `ticket_manifest`, `ticket_create`, `ticket_list`, `ticket_show`, `ticket_update`, `ticket_comment`, `ticket_close`, `ticket_reopen`, `ticket_next`, `ticket_claim`, `ticket_release`, `ticket_block`, `ticket_unblock`, `ticket_blockers`, `ticket_blocked`, `ticket_tree`, `ticket_history`), `resources/list`, `resources/read` (`ticket://manifest`, `ticket://list/ready`, `ticket://<key>`, `ticket://history/<key>`, `ticket://blockers/<key>`), and `prompts/list`, `prompts/get` (`ticket_agent_workflow`, `ticket_triage_ticket`, `ticket_close_summary`, `ticket_dependency_review`).
+
+An optional SDK-based MCP adapter is provided at `ticket_mcp_sdk.py` using the optional extra:
+
+```bash
+python3 -m pip install "ticket-system[mcp]"
+python3 ticket_mcp_sdk.py --db .tickets/tickets.db
+```
+
+## Optional HTTP API Adapter & v2.0 Features
+
+- **HTTP JSON API (stdlib-only, binds `127.0.0.1` by default):** `python3 ticket_http.py --port 8787 --db .tickets/tickets.db`
+- **Labels & artifacts:** `ticket label add|remove|list`, `ticket artifact add|list|remove`, `ticket list --label <name>`
+- **Claim leases & heartbeats:** `ticket claim T-1 --agent agent-a --lease 30m`, `ticket heartbeat T-1 --agent agent-a --lease 30m`
+- **WAL mode:** `ticket init --wal`
+- **Search, reports, Markdown export:** `ticket search <query>`, `ticket report --json`, `ticket export --format markdown`
+- **Metadata & Git link:** `ticket meta set|get|list`, `ticket git-link T-1`
+- **Graph formats:** `ticket tree T-1 --format dot|mermaid`
+- **Shell completions & config:** `ticket completion bash|zsh|fish` and optional `.tickets/config.json` (`db`, `actor`, `agent`)
 
 ## Exit Codes
 
