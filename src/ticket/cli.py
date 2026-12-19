@@ -1,9 +1,11 @@
 """CLI parser, command handlers, and centralized error handling."""
 
 import argparse
+import json
 import sqlite3
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator, List, Optional, Sequence
 
 from .constants import (
@@ -36,7 +38,14 @@ from .formatting import (
     format_tree,
 )
 from .manifest import get_manifest
-from .output import emit, emit_json, error_response, format_error_text, success_response
+from .output import (
+    emit,
+    emit_json,
+    error_response,
+    format_error_text,
+    json_dumps,
+    success_response,
+)
 from .repository import TicketRepository
 from .service import TicketService
 
@@ -127,11 +136,38 @@ def _cmd_manifest(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+def _resolve_description(args: argparse.Namespace) -> Optional[str]:
+    direct = getattr(args, "description", None)
+    desc_file = getattr(args, "desc_file", None)
+    desc_stdin = bool(getattr(args, "desc_stdin", False))
+
+    provided = sum(
+        1 for flag in (direct is not None, desc_file is not None, desc_stdin) if flag
+    )
+    if provided > 1:
+        raise ValidationError(
+            "Specify at most one of --description/--desc, --desc-file, or --desc-stdin.",
+            retryable=False,
+        )
+    if desc_file is not None:
+        try:
+            return Path(desc_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValidationError(
+                f"Could not read --desc-file '{desc_file}': {exc}",
+                retryable=False,
+            ) from exc
+    if desc_stdin:
+        return sys.stdin.read()
+    return direct
+
+
 def _cmd_create(args: argparse.Namespace) -> int:
+    description = _resolve_description(args)
     with _open_service(args) as service:
         ticket = service.create_ticket(
             title=args.title,
-            description=args.description,
+            description=description,
             status=args.status,
             priority=args.priority,
             type_=args.type,
@@ -177,11 +213,12 @@ def _cmd_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
+    description = _resolve_description(args)
     with _open_service(args) as service:
         result = service.update_ticket(
             ticket_key=args.ticket_key,
             title=args.title,
-            description=args.description,
+            description=description,
             status=args.status,
             priority=args.priority,
             type_=args.type,
@@ -369,6 +406,68 @@ def _cmd_history(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    with _open_service(args) as service:
+        snapshot = service.export_data()
+
+    if args.output is not None:
+        out_path = Path(args.output)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json_dumps(snapshot) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise ValidationError(
+                f"Could not write export file '{args.output}': {exc}",
+                retryable=False,
+            ) from exc
+        counts = {
+            "tickets": len(snapshot["tickets"]),
+            "comments": len(snapshot["comments"]),
+            "events": len(snapshot["events"]),
+            "dependencies": len(snapshot["dependencies"]),
+        }
+        emit(
+            success_response({"output": str(out_path), "counts": counts}),
+            json_mode=args.json,
+            text=f"Exported {counts['tickets']} tickets to {out_path}",
+        )
+    else:
+        emit(success_response(snapshot), json_mode=True)
+    return EXIT_SUCCESS
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    in_path = Path(args.file)
+    try:
+        raw = in_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValidationError(
+            f"Could not read import file '{args.file}': {exc}",
+            retryable=False,
+        ) from exc
+    try:
+        snapshot = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(
+            f"Invalid JSON in import file '{args.file}': {exc}",
+            retryable=False,
+        ) from exc
+
+    with _open_service(args) as service:
+        result = service.import_data(snapshot)
+
+    counts = result["imported"]
+    emit(
+        success_response(result),
+        json_mode=args.json,
+        text=(
+            f"Imported {counts['tickets']} tickets, {counts['comments']} comments, "
+            f"{counts['events']} events, {counts['dependencies']} dependencies"
+        ),
+    )
+    return EXIT_SUCCESS
+
+
 def _add_global_options(parser: argparse.ArgumentParser, suppress_defaults: bool) -> None:
     default_none = argparse.SUPPRESS if suppress_defaults else None
     default_false = argparse.SUPPRESS if suppress_defaults else False
@@ -453,6 +552,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ticket description",
     )
     p_create.add_argument(
+        "--desc-file",
+        dest="desc_file",
+        default=None,
+        help="Read ticket description from UTF-8 file",
+    )
+    p_create.add_argument(
+        "--desc-stdin",
+        dest="desc_stdin",
+        action="store_true",
+        default=False,
+        help="Read ticket description from stdin",
+    )
+    p_create.add_argument(
         "--status",
         default=DEFAULT_STATUS,
         help="Initial status (open, ready, doing, blocked, review, done, cancelled)",
@@ -516,6 +628,19 @@ def build_parser() -> argparse.ArgumentParser:
         dest="description",
         default=None,
         help="New ticket description",
+    )
+    p_update.add_argument(
+        "--desc-file",
+        dest="desc_file",
+        default=None,
+        help="Read new description from UTF-8 file",
+    )
+    p_update.add_argument(
+        "--desc-stdin",
+        dest="desc_stdin",
+        action="store_true",
+        default=False,
+        help="Read new description from stdin",
     )
     p_update.add_argument("--status", default=None, help="New status")
     p_update.add_argument("--priority", default=None, help="New priority")
@@ -664,6 +789,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_history.add_argument("ticket_key", help="Ticket key (e.g. T-1)")
     p_history.set_defaults(func=_cmd_history)
+
+    p_export = subparsers.add_parser(
+        "export",
+        parents=[sub_common],
+        help="Export database snapshot as JSON",
+        description="Export tickets, comments, events, and dependencies to JSON.",
+    )
+    p_export.add_argument(
+        "--output",
+        default=None,
+        help="Write export JSON to file path instead of stdout",
+    )
+    p_export.set_defaults(func=_cmd_export)
+
+    p_import = subparsers.add_parser(
+        "import",
+        parents=[sub_common],
+        help="Import database snapshot from JSON file",
+        description="Atomically import tickets, comments, events, and dependencies.",
+    )
+    p_import.add_argument("file", help="Path to JSON export file")
+    p_import.set_defaults(func=_cmd_import)
 
     return parser
 

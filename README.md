@@ -44,6 +44,15 @@ python3 -m ticket show T-1 --json
 python3 -m ticket update T-1 --priority urgent --actor alice
 python3 -m ticket comment T-1 "Schema drafted." --author alice
 python3 -m ticket history T-1 --json
+python3 -m ticket create "Multi-line spec" --desc-file ./body.md
+printf "Line 1\nLine 2\n" | python3 -m ticket update T-1 --desc-stdin
+```
+
+## Export and Import
+
+```bash
+python3 -m ticket export --output backup.json --json
+python3 -m ticket import backup.json --db ./restored.db --json
 ```
 
 Supported enums:

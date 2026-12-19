@@ -596,3 +596,190 @@ class TicketRepository:
             self.conn.rollback()
         except sqlite3.Error:
             pass
+
+    def export_snapshot(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Export tickets, comments, events, and links keyed by public ticket keys."""
+        tickets = [
+            dict(row)
+            for row in self.conn.execute(
+                """
+                SELECT key, title, description, status, priority, type,
+                       assignee, resolution, created_at, updated_at, closed_at
+                FROM tickets
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        ]
+        comments = [
+            dict(row)
+            for row in self.conn.execute(
+                """
+                SELECT t.key AS ticket_key, c.author, c.body, c.created_at
+                FROM comments c
+                JOIN tickets t ON t.id = c.ticket_id
+                ORDER BY c.id ASC
+                """
+            ).fetchall()
+        ]
+        events: List[Dict[str, Any]] = []
+        for row in self.conn.execute(
+            """
+            SELECT t.key AS ticket_key, e.actor, e.event_type,
+                   e.old_value, e.new_value, e.metadata_json, e.created_at
+            FROM events e
+            LEFT JOIN tickets t ON t.id = e.ticket_id
+            ORDER BY e.id ASC
+            """
+        ).fetchall():
+            item = dict(row)
+            raw_meta = item.pop("metadata_json", None)
+            if raw_meta:
+                try:
+                    item["metadata"] = json.loads(raw_meta)
+                except json.JSONDecodeError:
+                    item["metadata"] = {}
+            else:
+                item["metadata"] = {}
+            events.append(item)
+
+        dependencies = [
+            dict(row)
+            for row in self.conn.execute(
+                """
+                SELECT s.key AS source, t.key AS target, l.link_type AS type,
+                       l.note, l.created_at, l.created_by
+                FROM ticket_links l
+                JOIN tickets s ON s.id = l.source_ticket_id
+                JOIN tickets t ON t.id = l.target_ticket_id
+                ORDER BY l.id ASC
+                """
+            ).fetchall()
+        ]
+        return {
+            "tickets": tickets,
+            "comments": comments,
+            "events": events,
+            "dependencies": dependencies,
+        }
+
+    def import_snapshot(
+        self,
+        tickets: Sequence[Dict[str, Any]],
+        comments: Sequence[Dict[str, Any]],
+        events: Sequence[Dict[str, Any]],
+        dependencies: Sequence[Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Atomically insert a validated snapshot of tickets and related records."""
+        key_to_id: Dict[str, int] = {}
+        self.begin_immediate()
+        try:
+            for item in tickets:
+                cursor = self.conn.execute(
+                    """
+                    INSERT INTO tickets (
+                        key, title, description, status, priority, type,
+                        assignee, resolution, created_at, updated_at, closed_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["key"],
+                        item["title"],
+                        item.get("description"),
+                        item["status"],
+                        item["priority"],
+                        item["type"],
+                        item.get("assignee"),
+                        item.get("resolution"),
+                        item["created_at"],
+                        item["updated_at"],
+                        item.get("closed_at"),
+                    ),
+                )
+                key_to_id[item["key"]] = int(cursor.lastrowid)
+
+            for comment in comments:
+                ticket_id = key_to_id.get(comment["ticket_key"])
+                if ticket_id is None:
+                    raise DatabaseError(
+                        f"Comment references unknown ticket key: {comment['ticket_key']}"
+                    )
+                self.conn.execute(
+                    """
+                    INSERT INTO comments (ticket_id, author, body, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        ticket_id,
+                        comment.get("author"),
+                        comment["body"],
+                        comment["created_at"],
+                    ),
+                )
+
+            for event in events:
+                ticket_key = event.get("ticket_key")
+                ticket_id: Optional[int] = None
+                if ticket_key is not None:
+                    ticket_id = key_to_id.get(ticket_key)
+                    if ticket_id is None:
+                        raise DatabaseError(
+                            f"Event references unknown ticket key: {ticket_key}"
+                        )
+                metadata = event.get("metadata")
+                metadata_json = json.dumps(metadata) if metadata is not None else None
+                self.conn.execute(
+                    """
+                    INSERT INTO events (
+                        ticket_id, actor, event_type, old_value, new_value,
+                        metadata_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ticket_id,
+                        event.get("actor"),
+                        event["event_type"],
+                        event.get("old_value"),
+                        event.get("new_value"),
+                        metadata_json,
+                        event["created_at"],
+                    ),
+                )
+
+            for dep in dependencies:
+                source_id = key_to_id.get(dep["source"])
+                target_id = key_to_id.get(dep["target"])
+                if source_id is None or target_id is None:
+                    raise DatabaseError(
+                        f"Dependency references unknown ticket key: {dep['source']} -> {dep['target']}"
+                    )
+                self.conn.execute(
+                    """
+                    INSERT INTO ticket_links (
+                        source_ticket_id, target_ticket_id, link_type,
+                        note, created_at, created_by, metadata_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        source_id,
+                        target_id,
+                        dep.get("type", "blocks"),
+                        dep.get("note"),
+                        dep["created_at"],
+                        dep.get("created_by"),
+                    ),
+                )
+
+            self.commit()
+        except BaseException:
+            self.rollback()
+            raise
+
+        return {
+            "tickets": len(tickets),
+            "comments": len(comments),
+            "events": len(events),
+            "dependencies": len(dependencies),
+        }

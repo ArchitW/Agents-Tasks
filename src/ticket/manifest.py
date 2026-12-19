@@ -155,6 +155,22 @@ COMMAND_SPECS: List[Dict[str, Any]] = [
                 "description": "Ticket description",
             },
             {
+                "name": "--desc-file",
+                "aliases": [],
+                "type": "path",
+                "required": False,
+                "default": None,
+                "description": "Read ticket description from UTF-8 file",
+            },
+            {
+                "name": "--desc-stdin",
+                "aliases": [],
+                "type": "boolean",
+                "required": False,
+                "default": False,
+                "description": "Read ticket description from stdin",
+            },
+            {
                 "name": "--status",
                 "aliases": [],
                 "type": "enum",
@@ -383,6 +399,22 @@ COMMAND_SPECS: List[Dict[str, Any]] = [
                 "required": False,
                 "default": None,
                 "description": "Updated description",
+            },
+            {
+                "name": "--desc-file",
+                "aliases": [],
+                "type": "path",
+                "required": False,
+                "default": None,
+                "description": "Read updated description from UTF-8 file",
+            },
+            {
+                "name": "--desc-stdin",
+                "aliases": [],
+                "type": "boolean",
+                "required": False,
+                "default": False,
+                "description": "Read updated description from stdin",
             },
             {
                 "name": "--status",
@@ -1079,6 +1111,88 @@ COMMAND_SPECS: List[Dict[str, Any]] = [
             },
         ],
         "exit_codes": [0, 3, 5],
+    },
+    {
+        "name": "export",
+        "summary": "Export database snapshot as JSON",
+        "usage": "ticket export [options]",
+        "category": "system",
+        "requires_database": True,
+        "supports_json": True,
+        "arguments": [],
+        "options": [
+            {
+                "name": "--output",
+                "aliases": [],
+                "type": "path",
+                "required": False,
+                "default": None,
+                "description": "Output JSON file path (defaults to stdout)",
+            },
+            _opt_db(),
+            _opt_json(),
+        ],
+        "examples": [
+            "ticket export --json",
+            "ticket export --output backup.json --json",
+        ],
+        "success_response": {
+            "top_level_fields": ["ok", "format_version", "schema_version", "tickets"],
+            "description": "Returns exported JSON snapshot or file summary when --output is set",
+        },
+        "errors": [
+            {
+                "code": "validation_error",
+                "exit_code": 2,
+                "description": "Output file could not be written",
+            },
+            {
+                "code": "database_error",
+                "exit_code": 5,
+                "description": "Database operation failed",
+            },
+        ],
+        "exit_codes": [0, 2, 5],
+    },
+    {
+        "name": "import",
+        "summary": "Import database snapshot from JSON file",
+        "usage": "ticket import <file> [options]",
+        "category": "system",
+        "requires_database": True,
+        "supports_json": True,
+        "arguments": [
+            {
+                "name": "file",
+                "type": "path",
+                "required": True,
+                "description": "Path to JSON export file",
+            }
+        ],
+        "options": [_opt_db(), _opt_json()],
+        "examples": ["ticket import backup.json --json"],
+        "success_response": {
+            "top_level_fields": ["ok", "imported"],
+            "description": "Returns counts of imported tickets, comments, events, and dependencies",
+        },
+        "errors": [
+            {
+                "code": "validation_error",
+                "exit_code": 2,
+                "description": "Invalid file, JSON, schema, or reference",
+            },
+            {
+                "code": "conflict",
+                "exit_code": 4,
+                "description": "Ticket key conflict or dependency cycle/duplicate",
+            },
+            {
+                "code": "database_error",
+                "exit_code": 5,
+                "description": "Database operation failed",
+            },
+        ],
+        "exit_codes": [0, 2, 4, 5],
     },
 ]
 
