@@ -455,6 +455,111 @@ def _rpc_error(msg_id: Any, code: int, message: str) -> Dict[str, Any]:
     }
 
 
+MCP_RESOURCES = (
+    {
+        "uri": "ticket://manifest",
+        "name": "manifest",
+        "description": "Machine-readable CLI and tool manifest",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "ticket://list/ready",
+        "name": "ready_tickets",
+        "description": "List of tickets with status 'ready'",
+        "mimeType": "application/json",
+    },
+)
+
+MCP_PROMPTS = (
+    {
+        "name": "ticket_agent_workflow",
+        "description": "Recommended autonomous agent ticket workflow",
+        "arguments": [],
+    },
+    {
+        "name": "ticket_triage_ticket",
+        "description": "Inspect blockers, status, and priority to recommend next step",
+        "arguments": [{"name": "ticket_key", "description": "Ticket key", "required": True}],
+    },
+    {
+        "name": "ticket_close_summary",
+        "description": "Draft a concise resolution summary before closing a ticket",
+        "arguments": [{"name": "ticket_key", "description": "Ticket key", "required": True}],
+    },
+    {
+        "name": "ticket_dependency_review",
+        "description": "Review upstream blockers and downstream impact for a ticket",
+        "arguments": [{"name": "ticket_key", "description": "Ticket key", "required": True}],
+    },
+)
+
+
+def read_resource(uri: str, db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Resolve a ticket:// resource URI into a JSON-serializable envelope."""
+    if not isinstance(uri, str) or not uri.startswith("ticket://"):
+        raise ValidationError(f"Unsupported resource URI: {uri}", retryable=False)
+    target = uri[len("ticket://"):].strip("/")
+    if target == "manifest":
+        return get_manifest()
+    if target == "list/ready":
+        return call_tool("ticket_list", {"status": "ready"}, db_path=db_path)
+    if target.startswith("history/"):
+        key = target[len("history/"):]
+        return call_tool("ticket_history", {"ticket_key": key}, db_path=db_path)
+    if target.startswith("blockers/"):
+        key = target[len("blockers/"):]
+        return call_tool("ticket_blockers", {"ticket_key": key}, db_path=db_path)
+    if target and "/" not in target:
+        return call_tool("ticket_show", {"ticket_key": target}, db_path=db_path)
+    raise ValidationError(f"Unknown resource URI: {uri}", retryable=False)
+
+
+def get_prompt(name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Build MCP prompt messages for one of the built-in ticket prompts."""
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == "ticket_agent_workflow":
+        text = (
+            "Follow this loop: 1) Call ticket_manifest. 2) Call ticket_next(agent). "
+            "3) Call ticket_claim(ticket_key, agent). 4) Call ticket_show(ticket_key). "
+            "5) Implement and verify. 6) Call ticket_comment with progress. "
+            "7) Call ticket_close with a concrete resolution."
+        )
+        return {
+            "description": "Recommended autonomous agent ticket workflow",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
+    key = args.get("ticket_key")
+    if name in ("ticket_triage_ticket", "ticket_close_summary", "ticket_dependency_review"):
+        if not isinstance(key, str) or not key.strip():
+            raise ValidationError("Prompt requires 'ticket_key' argument.", retryable=False)
+        clean_key = key.strip()
+        if name == "ticket_triage_ticket":
+            text = (
+                f"Call ticket_show({clean_key}) and ticket_blockers({clean_key}). "
+                "Assess status, priority, blockers, and recommend the next action."
+            )
+            desc = f"Triage {clean_key}"
+        elif name == "ticket_close_summary":
+            text = (
+                f"Call ticket_show({clean_key}) and ticket_history({clean_key}). "
+                "Draft a concise resolution summary noting verification evidence before closing."
+            )
+            desc = f"Close summary for {clean_key}"
+        else:
+            text = (
+                f"Call ticket_tree({clean_key}, direction='blockers') and "
+                f"ticket_tree({clean_key}, direction='blocked'). Identify bottlenecks or risks."
+            )
+            desc = f"Dependency review for {clean_key}"
+        return {
+            "description": desc,
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
+    raise ValidationError(f"Unknown prompt: {name}", retryable=False)
+
+
 def handle_jsonrpc_message(
     request: Any,
     db_path: Optional[str] = None,
@@ -483,7 +588,7 @@ def handle_jsonrpc_message(
             msg_id,
             {
                 "protocolVersion": client_version or MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": VERSION},
             },
         )
@@ -529,6 +634,42 @@ def handle_jsonrpc_message(
                 "isError": not bool(payload.get("ok", False)),
             },
         )
+
+    if method == "resources/list":
+        return _rpc_result(msg_id, {"resources": list(MCP_RESOURCES)})
+
+    if method == "resources/read":
+        if not isinstance(params, dict) or not isinstance(params.get("uri"), str):
+            return _rpc_error(msg_id, -32602, "Invalid params: expected uri string")
+        uri = params["uri"]
+        try:
+            payload = read_resource(uri, db_path=db_path)
+        except TicketError as exc:
+            return _rpc_error(msg_id, -32602, exc.message)
+        return _rpc_result(
+            msg_id,
+            {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(payload),
+                    }
+                ]
+            },
+        )
+
+    if method == "prompts/list":
+        return _rpc_result(msg_id, {"prompts": list(MCP_PROMPTS)})
+
+    if method == "prompts/get":
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            return _rpc_error(msg_id, -32602, "Invalid params: expected prompt name")
+        try:
+            prompt_payload = get_prompt(params["name"], params.get("arguments"))
+        except TicketError as exc:
+            return _rpc_error(msg_id, -32602, exc.message)
+        return _rpc_result(msg_id, prompt_payload)
 
     return _rpc_error(msg_id, -32601, f"Method not found: {method}")
 

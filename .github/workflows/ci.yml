@@ -30,14 +30,20 @@ jobs:
           python -c "
           import ast, pathlib, sys
           stdlib = sys.stdlib_module_names
-          for p in sorted(pathlib.Path('src/ticket').glob('*.py')):
+          targets = sorted(pathlib.Path('src/ticket').glob('*.py')) + [
+              pathlib.Path('ticket_mcp.py'),
+              pathlib.Path('ticket_http.py'),
+          ]
+          for p in targets:
               tree = ast.parse(p.read_text(encoding='utf-8'))
               for node in ast.walk(tree):
                   if isinstance(node, ast.Import):
                       for a in node.names:
-                          assert a.name.split('.')[0] in stdlib, (p, a.name)
+                          top = a.name.split('.')[0]
+                          assert top in stdlib or top == 'ticket', (p, a.name)
                   elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                      assert node.module.split('.')[0] in stdlib, (p, node.module)
+                      top = node.module.split('.')[0]
+                      assert top in stdlib or top == 'ticket', (p, node.module)
           "
 
       - name: Smoke test installed CLI script
