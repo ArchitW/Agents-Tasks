@@ -1335,7 +1335,7 @@ CAPABILITIES: Dict[str, bool] = {
     "artifacts": False,
     "labels": False,
     "mcp_core": False,
-    "mcp_adapter_available": False,
+    "mcp_adapter_available": True,
     "http_api": False,
     "web_ui": False,
 }

@@ -128,6 +128,16 @@ Error example:
 
 Run `ticket manifest --json` (works without an initialized database) to discover commands, arguments, options, enums, exit codes, JSON response contracts, capabilities, and the recommended agent protocol.
 
+## MCP Adapter (Optional v1.5)
+
+An optional, dependency-free stdio JSON-RPC 2.0 MCP server is provided at `ticket_mcp.py`. It keeps the core `src/ticket/` package free of MCP protocol code and delegates all operations to `TicketService` with manifest-derived `ticket_*` tool schemas:
+
+```bash
+python3 ticket_mcp.py --db .tickets/tickets.db
+```
+
+Supported JSON-RPC methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call` (18 namespaced tools: `ticket_version`, `ticket_manifest`, `ticket_create`, `ticket_list`, `ticket_show`, `ticket_update`, `ticket_comment`, `ticket_close`, `ticket_reopen`, `ticket_next`, `ticket_claim`, `ticket_release`, `ticket_block`, `ticket_unblock`, `ticket_blockers`, `ticket_blocked`, `ticket_tree`, `ticket_history`). Tools only — MCP resources and prompts are deferred to v2.0.
+
 ## Exit Codes
 
 | Code | Name | Meaning |
