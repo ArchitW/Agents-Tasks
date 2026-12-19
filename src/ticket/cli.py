@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterator, List, Optional, Sequence
 
 from .constants import (
+    DEFAULT_LEASE_DURATION,
     DEFAULT_PRIORITY,
     DEFAULT_REOPEN_STATUS,
     DEFAULT_STATUS,
@@ -95,7 +96,7 @@ def _open_service(args: argparse.Namespace) -> Iterator[TicketService]:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     db_path = resolve_db_path(getattr(args, "db", None))
-    info = init_database(db_path)
+    info = init_database(db_path, wal=bool(getattr(args, "wal", False)))
     if info["already_existed"]:
         text = f"Ticket database already initialized at {info['path']}"
     else:
@@ -191,6 +192,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
             type_=args.type,
             assignee=args.assignee,
             blocked=blocked_filter,
+            label=args.label,
             limit=args.limit,
         )
     emit(
@@ -307,11 +309,28 @@ def _cmd_claim(args: argparse.Namespace) -> int:
             ticket_key=args.ticket_key,
             agent=args.agent,
             actor=args.actor,
+            lease=args.lease,
         )
     emit(
         success_response({"ticket": ticket}),
         json_mode=args.json,
         text=f"Claimed {ticket['key']} for {ticket['assignee']}",
+    )
+    return EXIT_SUCCESS
+
+
+def _cmd_heartbeat(args: argparse.Namespace) -> int:
+    with _open_service(args) as service:
+        ticket = service.heartbeat_ticket(
+            ticket_key=args.ticket_key,
+            agent=args.agent,
+            lease=args.lease,
+            actor=args.actor,
+        )
+    emit(
+        success_response({"ticket": ticket}),
+        json_mode=args.json,
+        text=f"Extended lease for {ticket['key']} until {ticket['lease_until']}",
     )
     return EXIT_SUCCESS
 
@@ -468,6 +487,50 @@ def _cmd_import(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+def _cmd_label(args: argparse.Namespace) -> int:
+    with _open_service(args) as service:
+        if args.label_action == "add":
+            data = service.add_label(args.ticket_key, args.name, actor=args.actor)
+            text = f"Added label '{data['label']}' to {data['ticket']['key']}"
+        elif args.label_action == "remove":
+            data = service.remove_label(args.ticket_key, args.name, actor=args.actor)
+            text = f"Removed label '{data['label']}' from {data['ticket']['key']}"
+        else:
+            data = service.list_labels(args.ticket_key)
+            text = ", ".join(data["labels"]) if data["labels"] else "No labels."
+    emit(success_response(data), json_mode=args.json, text=text)
+    return EXIT_SUCCESS
+
+
+def _cmd_artifact(args: argparse.Namespace) -> int:
+    with _open_service(args) as service:
+        if args.artifact_action == "add":
+            artifact = service.add_artifact(
+                args.ticket_key,
+                args.path,
+                kind=args.kind,
+                description=args.description,
+                actor=args.actor,
+            )
+            data = {"artifact": artifact}
+            text = f"Added artifact #{artifact['id']} to {artifact['ticket_key']}"
+        elif args.artifact_action == "remove":
+            data = service.remove_artifact(
+                args.ticket_key, args.artifact_id, actor=args.actor
+            )
+            text = f"Removed artifact #{args.artifact_id} from {data['ticket']['key']}"
+        else:
+            data = service.list_artifacts(args.ticket_key)
+            if not data["artifacts"]:
+                text = "No artifacts."
+            else:
+                text = "\n".join(
+                    f"#{a['id']} {a.get('path') or '-'}" for a in data["artifacts"]
+                )
+    emit(success_response(data), json_mode=args.json, text=text)
+    return EXIT_SUCCESS
+
+
 def _add_global_options(parser: argparse.ArgumentParser, suppress_defaults: bool) -> None:
     default_none = argparse.SUPPRESS if suppress_defaults else None
     default_false = argparse.SUPPRESS if suppress_defaults else False
@@ -517,7 +580,13 @@ def build_parser() -> argparse.ArgumentParser:
         "init",
         parents=[sub_common],
         help="Initialize a ticket database",
-        description="Create parent directory, SQLite database, and schema v1.",
+        description="Create parent directory, SQLite database, and current schema.",
+    )
+    p_init.add_argument(
+        "--wal",
+        action="store_true",
+        default=False,
+        help="Enable SQLite WAL journal mode",
     )
     p_init.set_defaults(func=_cmd_init)
 
@@ -596,6 +665,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--blocked",
         default=None,
         help="Filter by computed blocked state (true|false)",
+    )
+    p_list.add_argument(
+        "--label",
+        default=None,
+        help="Filter by attached label name",
     )
     p_list.add_argument(
         "--limit",
@@ -712,7 +786,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_claim.add_argument("ticket_key", help="Ticket key (e.g. T-1)")
     p_claim.add_argument("--agent", default=None, help="Agent identifier")
+    p_claim.add_argument(
+        "--lease",
+        default=None,
+        help="Optional lease duration (e.g. 30s, 15m, 2h, 1d)",
+    )
     p_claim.set_defaults(func=_cmd_claim)
+
+    p_heartbeat = subparsers.add_parser(
+        "heartbeat",
+        parents=[sub_common],
+        help="Extend an active claim lease",
+        description="Renew lease_until on a ticket currently claimed by --agent.",
+    )
+    p_heartbeat.add_argument("ticket_key", help="Ticket key (e.g. T-1)")
+    p_heartbeat.add_argument("--agent", default=None, help="Agent identifier")
+    p_heartbeat.add_argument(
+        "--lease",
+        default=DEFAULT_LEASE_DURATION,
+        help="Lease duration to extend by (default: 30m)",
+    )
+    p_heartbeat.set_defaults(func=_cmd_heartbeat)
 
     p_release = subparsers.add_parser(
         "release",
@@ -811,6 +905,52 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_import.add_argument("file", help="Path to JSON export file")
     p_import.set_defaults(func=_cmd_import)
+
+    p_label = subparsers.add_parser(
+        "label",
+        parents=[sub_common],
+        help="Manage ticket labels",
+        description="Add, remove, or list labels.",
+    )
+    label_sub = p_label.add_subparsers(
+        dest="label_action",
+        required=True,
+        metavar="<action>",
+        parser_class=_TicketArgumentParser,
+    )
+    p_label_add = label_sub.add_parser("add", parents=[sub_common], help="Add label to ticket")
+    p_label_add.add_argument("ticket_key", help="Ticket key")
+    p_label_add.add_argument("name", help="Label name")
+    p_label_rem = label_sub.add_parser("remove", parents=[sub_common], help="Remove label from ticket")
+    p_label_rem.add_argument("ticket_key", help="Ticket key")
+    p_label_rem.add_argument("name", help="Label name")
+    p_label_list = label_sub.add_parser("list", parents=[sub_common], help="List labels")
+    p_label_list.add_argument("ticket_key", nargs="?", default=None, help="Optional ticket key")
+    p_label.set_defaults(func=_cmd_label)
+
+    p_artifact = subparsers.add_parser(
+        "artifact",
+        parents=[sub_common],
+        help="Manage ticket artifacts",
+        description="Attach, list, or remove artifact references on tickets.",
+    )
+    art_sub = p_artifact.add_subparsers(
+        dest="artifact_action",
+        required=True,
+        metavar="<action>",
+        parser_class=_TicketArgumentParser,
+    )
+    p_art_add = art_sub.add_parser("add", parents=[sub_common], help="Attach artifact to ticket")
+    p_art_add.add_argument("ticket_key", help="Ticket key")
+    p_art_add.add_argument("path", help="Artifact path or URI")
+    p_art_add.add_argument("--kind", default=None, help="Optional artifact kind (e.g. patch, log)")
+    p_art_add.add_argument("--description", "--desc", dest="description", default=None, help="Optional description")
+    p_art_list = art_sub.add_parser("list", parents=[sub_common], help="List artifacts for ticket")
+    p_art_list.add_argument("ticket_key", help="Ticket key")
+    p_art_rem = art_sub.add_parser("remove", parents=[sub_common], help="Remove artifact from ticket")
+    p_art_rem.add_argument("ticket_key", help="Ticket key")
+    p_art_rem.add_argument("artifact_id", type=int, help="Artifact ID")
+    p_artifact.set_defaults(func=_cmd_artifact)
 
     return parser
 

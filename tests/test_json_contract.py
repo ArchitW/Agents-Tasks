@@ -34,6 +34,9 @@ EXPECTED_COMMANDS = {
     "history",
     "export",
     "import",
+    "heartbeat",
+    "label",
+    "artifact",
 }
 
 
@@ -197,6 +200,22 @@ class TestJSONContract(unittest.TestCase):
         code, imp = run_json("import", str(export_file), "--db", fresh_db, cwd=self.workdir)
         self.assertEqual(code, 0)
         self.assertIn("imported", imp)
+
+        code, clm2 = run_json("claim", "T-1", "--agent", "agent-a", "--lease", "10m", "--db", self.db, cwd=self.workdir)
+        self.assertEqual(code, 0)
+        self.assertIn("lease_until", clm2["ticket"])
+
+        code, hb = run_json("heartbeat", "T-1", "--agent", "agent-a", "--lease", "30m", "--db", self.db, cwd=self.workdir)
+        self.assertEqual(code, 0)
+        self.assertIn("ticket", hb)
+
+        code, lbl = run_json("label", "add", "T-1", "backend", "--db", self.db, cwd=self.workdir)
+        self.assertEqual(code, 0)
+        self.assertIn("labels", lbl)
+
+        code, art = run_json("artifact", "add", "T-1", "./patch.diff", "--kind", "patch", "--db", self.db, cwd=self.workdir)
+        self.assertEqual(code, 0)
+        self.assertIn("artifact", art)
 
     def test_error_envelope_shape(self) -> None:
         code, err = run_json("show", "T-404", "--db", self.db, cwd=self.workdir)

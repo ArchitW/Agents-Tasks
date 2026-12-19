@@ -88,10 +88,19 @@ class TestDatabaseConnectionAndSchema(unittest.TestCase):
 
         conn = connect(self.db_path)
         try:
-            for table in ("schema_meta", "tickets", "comments", "events", "ticket_links"):
+            for table in (
+                "schema_meta",
+                "tickets",
+                "comments",
+                "events",
+                "ticket_links",
+                "labels",
+                "ticket_labels",
+                "artifacts",
+            ):
                 self.assertTrue(table_exists(conn, table), f"Missing table {table}")
-            self.assertEqual(get_schema_version(conn), 1)
-            self.assertEqual(ensure_initialized(conn), 1)
+            self.assertEqual(get_schema_version(conn), SCHEMA_VERSION)
+            self.assertEqual(ensure_initialized(conn), SCHEMA_VERSION)
 
             indexes = {
                 row["name"]
@@ -123,9 +132,9 @@ class TestDatabaseConnectionAndSchema(unittest.TestCase):
 
         conn = connect(self.db_path)
         try:
-            self.assertEqual(migrate(conn), 1)
-            self.assertEqual(migrate(conn), 1)
-            self.assertEqual(get_schema_version(conn), 1)
+            self.assertEqual(migrate(conn), SCHEMA_VERSION)
+            self.assertEqual(migrate(conn), SCHEMA_VERSION)
+            self.assertEqual(get_schema_version(conn), SCHEMA_VERSION)
         finally:
             conn.close()
 

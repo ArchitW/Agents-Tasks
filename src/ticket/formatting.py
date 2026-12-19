@@ -49,6 +49,11 @@ def format_ticket_detail(data: Dict[str, Any]) -> str:
         f"Assignee: {ticket.get('assignee') or '-'}",
         f"Blocked: {'yes' if ticket.get('blocked') else 'no'}",
     ]
+    if ticket.get("lease_until"):
+        lines.append(f"Lease Until: {ticket['lease_until']}")
+    labels = data.get("labels", [])
+    if labels:
+        lines.append(f"Labels: {', '.join(labels)}")
     if ticket.get("resolution"):
         lines.append(f"Resolution: {ticket['resolution']}")
 
@@ -83,6 +88,14 @@ def format_ticket_detail(data: Dict[str, Any]) -> str:
         for comment in comments:
             author = comment.get("author") or "unknown"
             lines.append(f"  [{comment['created_at']}] {author}: {comment['body']}")
+
+    artifacts = data.get("artifacts", [])
+    if artifacts:
+        lines.append("")
+        lines.append("Artifacts:")
+        for art in artifacts:
+            kind = f" ({art['kind']})" if art.get("kind") else ""
+            lines.append(f"  #{art['id']} {art.get('path') or '-'}{kind}")
 
     return "\n".join(lines)
 

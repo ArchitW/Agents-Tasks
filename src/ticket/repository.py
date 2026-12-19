@@ -145,6 +145,7 @@ class TicketRepository:
         ticket_type: Optional[str] = None,
         assignee: Optional[str] = None,
         blocked: Optional[bool] = None,
+        label: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """List tickets with optional filters sorted by priority then creation time."""
@@ -167,6 +168,19 @@ class TicketRepository:
             conditions.append("COALESCE(bc.unresolved_count, 0) > 0")
         elif blocked is False:
             conditions.append("COALESCE(bc.unresolved_count, 0) = 0")
+        if label is not None:
+            conditions.append(
+                """
+                EXISTS (
+                    SELECT 1
+                    FROM ticket_labels tl
+                    JOIN labels lb ON lb.id = tl.label_id
+                    WHERE tl.ticket_id = t.id
+                      AND lb.name = ?
+                )
+                """
+            )
+            params.append(label)
 
         where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         limit_sql = ""
@@ -205,6 +219,7 @@ class TicketRepository:
             "type",
             "assignee",
             "resolution",
+            "lease_until",
             "updated_at",
             "closed_at",
         )
@@ -597,19 +612,152 @@ class TicketRepository:
         except sqlite3.Error:
             pass
 
+    def add_label(self, ticket_id: int, name: str, created_at: Optional[str] = None) -> bool:
+        """Attach a label to a ticket, returning True if newly added."""
+        created = created_at or utc_now()
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO labels (name, created_at) VALUES (?, ?)",
+                    (name, created),
+                )
+                label_row = self.conn.execute(
+                    "SELECT id FROM labels WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                cursor = self.conn.execute(
+                    "INSERT OR IGNORE INTO ticket_labels (ticket_id, label_id) VALUES (?, ?)",
+                    (ticket_id, label_row["id"]),
+                )
+                return cursor.rowcount > 0
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"Failed to add label: {exc}") from exc
+
+    def remove_label(self, ticket_id: int, name: str) -> bool:
+        """Detach a label from a ticket, returning True if removed."""
+        try:
+            with self.conn:
+                cursor = self.conn.execute(
+                    """
+                    DELETE FROM ticket_labels
+                    WHERE ticket_id = ?
+                      AND label_id IN (SELECT id FROM labels WHERE name = ?)
+                    """,
+                    (ticket_id, name),
+                )
+                return cursor.rowcount > 0
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"Failed to remove label: {exc}") from exc
+
+    def list_labels(self, ticket_id: Optional[int] = None) -> List[str]:
+        """List sorted labels for one ticket or all labels in the database."""
+        if ticket_id is not None:
+            rows = self.conn.execute(
+                """
+                SELECT lb.name
+                FROM ticket_labels tl
+                JOIN labels lb ON lb.id = tl.label_id
+                WHERE tl.ticket_id = ?
+                ORDER BY lb.name ASC
+                """,
+                (ticket_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT name FROM labels ORDER BY name ASC"
+            ).fetchall()
+        return [str(row["name"]) for row in rows]
+
+    def add_artifact(
+        self,
+        ticket_id: int,
+        path: Optional[str],
+        kind: Optional[str] = None,
+        description: Optional[str] = None,
+        created_by: Optional[str] = None,
+        created_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Attach an artifact record to a ticket."""
+        created = created_at or utc_now()
+        try:
+            with self.conn:
+                cursor = self.conn.execute(
+                    """
+                    INSERT INTO artifacts (ticket_id, path, kind, description, created_at, created_by)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (ticket_id, path, kind, description, created, created_by),
+                )
+                artifact_id = cursor.lastrowid
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"Failed to add artifact: {exc}") from exc
+
+        row = self.conn.execute(
+            """
+            SELECT a.id, t.key AS ticket_key, a.path, a.kind, a.description,
+                   a.created_at, a.created_by
+            FROM artifacts a
+            JOIN tickets t ON t.id = a.ticket_id
+            WHERE a.id = ?
+            """,
+            (artifact_id,),
+        ).fetchone()
+        return dict(row)
+
+    def list_artifacts(self, ticket_id: int) -> List[Dict[str, Any]]:
+        """List artifacts attached to a ticket."""
+        rows = self.conn.execute(
+            """
+            SELECT a.id, t.key AS ticket_key, a.path, a.kind, a.description,
+                   a.created_at, a.created_by
+            FROM artifacts a
+            JOIN tickets t ON t.id = a.ticket_id
+            WHERE a.ticket_id = ?
+            ORDER BY a.id ASC
+            """,
+            (ticket_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def remove_artifact(self, ticket_id: int, artifact_id: int) -> bool:
+        """Delete an artifact record belonging to ticket_id."""
+        try:
+            with self.conn:
+                cursor = self.conn.execute(
+                    "DELETE FROM artifacts WHERE ticket_id = ? AND id = ?",
+                    (ticket_id, artifact_id),
+                )
+                return cursor.rowcount > 0
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"Failed to remove artifact: {exc}") from exc
+
     def export_snapshot(self) -> Dict[str, List[Dict[str, Any]]]:
-        """Export tickets, comments, events, and links keyed by public ticket keys."""
+        """Export tickets, comments, events, links, labels, and artifacts."""
         tickets = [
             dict(row)
             for row in self.conn.execute(
                 """
                 SELECT key, title, description, status, priority, type,
-                       assignee, resolution, created_at, updated_at, closed_at
+                       assignee, resolution, lease_until, created_at, updated_at, closed_at
                 FROM tickets
                 ORDER BY id ASC
                 """
             ).fetchall()
         ]
+        label_map: Dict[str, List[str]] = {}
+        for row in self.conn.execute(
+            """
+            SELECT t.key AS ticket_key, lb.name
+            FROM ticket_labels tl
+            JOIN tickets t ON t.id = tl.ticket_id
+            JOIN labels lb ON lb.id = tl.label_id
+            ORDER BY lb.name ASC
+            """
+        ).fetchall():
+            label_map.setdefault(row["ticket_key"], []).append(row["name"])
+        for item in tickets:
+            item["labels"] = label_map.get(item["key"], [])
+
         comments = [
             dict(row)
             for row in self.conn.execute(
@@ -655,11 +803,24 @@ class TicketRepository:
                 """
             ).fetchall()
         ]
+        artifacts = [
+            dict(row)
+            for row in self.conn.execute(
+                """
+                SELECT t.key AS ticket_key, a.path, a.kind, a.description,
+                       a.created_at, a.created_by
+                FROM artifacts a
+                JOIN tickets t ON t.id = a.ticket_id
+                ORDER BY a.id ASC
+                """
+            ).fetchall()
+        ]
         return {
             "tickets": tickets,
             "comments": comments,
             "events": events,
             "dependencies": dependencies,
+            "artifacts": artifacts,
         }
 
     def import_snapshot(
@@ -668,9 +829,11 @@ class TicketRepository:
         comments: Sequence[Dict[str, Any]],
         events: Sequence[Dict[str, Any]],
         dependencies: Sequence[Dict[str, Any]],
+        artifacts: Sequence[Dict[str, Any]] = (),
     ) -> Dict[str, int]:
         """Atomically insert a validated snapshot of tickets and related records."""
         key_to_id: Dict[str, int] = {}
+        label_count = 0
         self.begin_immediate()
         try:
             for item in tickets:
@@ -678,9 +841,9 @@ class TicketRepository:
                     """
                     INSERT INTO tickets (
                         key, title, description, status, priority, type,
-                        assignee, resolution, created_at, updated_at, closed_at
+                        assignee, resolution, lease_until, created_at, updated_at, closed_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item["key"],
@@ -691,12 +854,28 @@ class TicketRepository:
                         item["type"],
                         item.get("assignee"),
                         item.get("resolution"),
+                        item.get("lease_until"),
                         item["created_at"],
                         item["updated_at"],
                         item.get("closed_at"),
                     ),
                 )
-                key_to_id[item["key"]] = int(cursor.lastrowid)
+                ticket_id = int(cursor.lastrowid)
+                key_to_id[item["key"]] = ticket_id
+                for label_name in item.get("labels") or ():
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO labels (name, created_at) VALUES (?, ?)",
+                        (label_name, item["created_at"]),
+                    )
+                    label_row = self.conn.execute(
+                        "SELECT id FROM labels WHERE name = ?",
+                        (label_name,),
+                    ).fetchone()
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO ticket_labels (ticket_id, label_id) VALUES (?, ?)",
+                        (ticket_id, label_row["id"]),
+                    )
+                    label_count += 1
 
             for comment in comments:
                 ticket_id = key_to_id.get(comment["ticket_key"])
@@ -772,6 +951,29 @@ class TicketRepository:
                     ),
                 )
 
+            for artifact in artifacts:
+                ticket_id = key_to_id.get(artifact["ticket_key"])
+                if ticket_id is None:
+                    raise DatabaseError(
+                        f"Artifact references unknown ticket key: {artifact['ticket_key']}"
+                    )
+                self.conn.execute(
+                    """
+                    INSERT INTO artifacts (
+                        ticket_id, path, kind, description, created_at, created_by
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ticket_id,
+                        artifact.get("path"),
+                        artifact.get("kind"),
+                        artifact.get("description"),
+                        artifact["created_at"],
+                        artifact.get("created_by"),
+                    ),
+                )
+
             self.commit()
         except BaseException:
             self.rollback()
@@ -782,4 +984,6 @@ class TicketRepository:
             "comments": len(comments),
             "events": len(events),
             "dependencies": len(dependencies),
+            "labels": label_count,
+            "artifacts": len(artifacts),
         }

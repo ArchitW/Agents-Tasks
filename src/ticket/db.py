@@ -199,8 +199,63 @@ def migrate_to_1(conn: sqlite3.Connection) -> None:
         raise DatabaseError(f"Failed to apply schema migration v1: {exc}") from exc
 
 
-MIGRATIONS: Dict[int, Callable[[sqlite3.Connection], None]] = {
+MIGRATIONS: Dict[int, Callable[[sqlite3.Connection], None]] = {}
+
+
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(row["name"] == column for row in rows)
+
+
+def migrate_to_2(conn: sqlite3.Connection) -> None:
+    """Apply schema migration v2: labels, artifacts, and ticket lease_until."""
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS labels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL,
+            CHECK (length(trim(name)) > 0)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS ticket_labels (
+            ticket_id INTEGER NOT NULL,
+            label_id INTEGER NOT NULL,
+            PRIMARY KEY (ticket_id, label_id),
+            FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE,
+            FOREIGN KEY (label_id) REFERENCES labels(id) ON DELETE CASCADE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS artifacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id INTEGER NOT NULL,
+            path TEXT,
+            kind TEXT,
+            description TEXT,
+            created_at TEXT NOT NULL,
+            created_by TEXT,
+            FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_ticket_labels_label_id ON ticket_labels(label_id)",
+        "CREATE INDEX IF NOT EXISTS idx_artifacts_ticket_id ON artifacts(ticket_id)",
+    )
+    try:
+        with conn:
+            if not _column_exists(conn, "tickets", "lease_until"):
+                conn.execute("ALTER TABLE tickets ADD COLUMN lease_until TEXT")
+            for statement in statements:
+                conn.execute(statement)
+            set_schema_version(conn, 2)
+    except sqlite3.Error as exc:
+        raise DatabaseError(f"Failed to apply schema migration v2: {exc}") from exc
+
+
+MIGRATIONS = {
     1: migrate_to_1,
+    2: migrate_to_2,
 }
 
 
@@ -209,7 +264,7 @@ def migrate(conn: sqlite3.Connection) -> int:
     current = get_schema_version(conn)
     if current is None:
         migrate_to_1(conn)
-        return 1
+        current = 1
 
     if current > SCHEMA_VERSION:
         raise DatabaseError(
@@ -266,7 +321,7 @@ def ensure_initialized(conn: sqlite3.Connection) -> int:
     return version
 
 
-def init_database(db_path: PathLike) -> Dict[str, Any]:
+def init_database(db_path: PathLike, wal: bool = False) -> Dict[str, Any]:
     """Create parent directory, initialize SQLite database, and run migrations."""
     path = Path(db_path)
     existed_before = path.exists()
@@ -278,11 +333,20 @@ def init_database(db_path: PathLike) -> Dict[str, Any]:
         raise DatabaseError(f"Could not create database directory: {exc}") from exc
 
     conn: Optional[sqlite3.Connection] = None
+    journal_mode = "delete"
     try:
         conn = connect(path)
         if existed_before:
             already_initialized = get_schema_version(conn) is not None
         schema_version = migrate(conn)
+        if wal:
+            row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            journal_mode = str(row[0]).lower() if row else "wal"
+        else:
+            row = conn.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(row[0]).lower() if row else "delete"
+    except sqlite3.Error as exc:
+        raise DatabaseError(f"Could not configure journal mode: {exc}") from exc
     finally:
         if conn is not None:
             conn.close()
@@ -292,4 +356,5 @@ def init_database(db_path: PathLike) -> Dict[str, Any]:
         "initialized": True,
         "already_existed": already_initialized,
         "schema_version": schema_version,
+        "journal_mode": journal_mode,
     }
