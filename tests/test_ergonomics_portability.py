@@ -92,7 +92,7 @@ class TestErgonomicsAndPortability(unittest.TestCase):
         exp = _run_cli(["export", "--db", self.db, "--json"], self.workdir)
         self.assertEqual(exp.returncode, 0)
         snapshot = json.loads(exp.stdout)
-        self.assertEqual(snapshot["format_version"], 1)
+        self.assertEqual(snapshot["format_version"], 2)
         self.assertEqual(len(snapshot["tickets"]), 2)
         self.assertEqual(len(snapshot["comments"]), 1)
         self.assertEqual(len(snapshot["dependencies"]), 1)

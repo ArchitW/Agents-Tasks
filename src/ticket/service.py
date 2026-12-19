@@ -4,18 +4,24 @@ import sqlite3
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .constants import (
+    DEFAULT_LEASE_DURATION,
     DEFAULT_PRIORITY,
     DEFAULT_REOPEN_STATUS,
     DEFAULT_STATUS,
     DEFAULT_TREE_DIRECTION,
     DEFAULT_TYPE,
+    EVENT_ARTIFACT_ADDED,
+    EVENT_ARTIFACT_REMOVED,
     EVENT_COMMENT_ADDED,
     EVENT_DEPENDENCY_ADDED,
     EVENT_DEPENDENCY_REMOVED,
+    EVENT_LABEL_ADDED,
+    EVENT_LABEL_REMOVED,
     EVENT_TICKET_ASSIGNED,
     EVENT_TICKET_CLAIMED,
     EVENT_TICKET_CLOSED,
     EVENT_TICKET_CREATED,
+    EVENT_TICKET_HEARTBEAT,
     EVENT_TICKET_PRIORITY_CHANGED,
     EVENT_TICKET_RELEASED,
     EVENT_TICKET_REOPENED,
@@ -43,7 +49,14 @@ from .errors import (
     ValidationError,
 )
 from .repository import TicketRepository
-from .utils import require_non_empty, utc_now, validate_enum
+from .utils import (
+    is_lease_expired,
+    parse_duration_seconds,
+    require_non_empty,
+    utc_now,
+    utc_plus_seconds,
+    validate_enum,
+)
 
 
 class TicketService:
@@ -116,6 +129,7 @@ class TicketService:
         type_: Optional[str] = None,
         assignee: Optional[str] = None,
         blocked: Optional[bool] = None,
+        label: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """List tickets matching optional filters."""
@@ -134,11 +148,12 @@ class TicketService:
             ticket_type=type_,
             assignee=assignee,
             blocked=blocked,
+            label=label,
             limit=limit,
         )
 
     def show_ticket(self, ticket_key: str) -> Dict[str, Any]:
-        """Return full ticket detail including comments, blockers, blocked, and events."""
+        """Return full ticket detail including comments, blockers, blocked, labels, artifacts, and events."""
         ticket = self._require_ticket(ticket_key)
         ticket_id = ticket["id"]
         return {
@@ -146,6 +161,8 @@ class TicketService:
             "comments": self.repo.list_comments(ticket_id),
             "blockers": self.repo.get_blockers(ticket_id),
             "blocked": self.repo.get_blocked(ticket_id),
+            "labels": self.repo.list_labels(ticket_id),
+            "artifacts": self.repo.list_artifacts(ticket_id),
             "events": self.repo.list_events(ticket_id),
         }
 
@@ -287,6 +304,7 @@ class TicketService:
 
         updates: Dict[str, Any] = {
             "status": "done",
+            "lease_until": None,
             "closed_at": now,
             "updated_at": now,
         }
@@ -357,11 +375,16 @@ class TicketService:
         ticket_key: str,
         agent: Optional[str],
         actor: Optional[str] = None,
+        lease: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Atomically claim an unblocked, available ticket for agent."""
+        """Atomically claim an unblocked, available (or lease-expired) ticket for agent."""
         clean_agent = self._require_agent(agent)
         clean_actor = actor.strip() if actor and actor.strip() else clean_agent
         key = require_non_empty(ticket_key, "ticket_key")
+        lease_until: Optional[str] = None
+        if lease is not None:
+            lease_seconds = parse_duration_seconds(lease)
+            lease_until = utc_plus_seconds(lease_seconds)
 
         self.repo.begin_immediate()
         try:
@@ -375,12 +398,14 @@ class TicketService:
                     retryable=False,
                 )
 
-            if ticket.get("assignee") and ticket["assignee"] != clean_agent:
-                raise AlreadyClaimedError(
-                    f"Ticket {key} is already claimed by {ticket['assignee']}.",
-                    assignee=ticket["assignee"],
-                    retryable=False,
-                )
+            current_assignee = ticket.get("assignee")
+            if current_assignee and current_assignee != clean_agent:
+                if not is_lease_expired(ticket.get("lease_until")):
+                    raise AlreadyClaimedError(
+                        f"Ticket {key} is already claimed by {current_assignee}.",
+                        assignee=current_assignee,
+                        retryable=False,
+                    )
 
             blockers = [
                 b for b in self.repo.get_blockers(ticket["id"]) if not b["resolved"]
@@ -402,6 +427,7 @@ class TicketService:
                 {
                     "assignee": clean_agent,
                     "status": "doing",
+                    "lease_until": lease_until,
                     "updated_at": now,
                 },
                 commit=False,
@@ -412,7 +438,54 @@ class TicketService:
                 actor=clean_actor,
                 old_value=old_status,
                 new_value="doing",
-                metadata={"agent": clean_agent},
+                metadata={"agent": clean_agent, "lease_until": lease_until},
+                created_at=now,
+                commit=False,
+            )
+            self.repo.commit()
+            return updated
+        except BaseException:
+            self.repo.rollback()
+            raise
+
+    def heartbeat_ticket(
+        self,
+        ticket_key: str,
+        agent: Optional[str],
+        lease: str = DEFAULT_LEASE_DURATION,
+        actor: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Extend the claim lease for a ticket owned by agent."""
+        clean_agent = self._require_agent(agent)
+        clean_actor = actor.strip() if actor and actor.strip() else clean_agent
+        key = require_non_empty(ticket_key, "ticket_key")
+        lease_seconds = parse_duration_seconds(lease)
+        lease_until = utc_plus_seconds(lease_seconds)
+
+        self.repo.begin_immediate()
+        try:
+            ticket = self.repo.get_ticket_by_key(key)
+            if ticket is None:
+                raise NotFoundError(f"Ticket {key} not found.", retryable=False)
+            if ticket.get("assignee") != clean_agent:
+                raise ConflictError(
+                    f"Ticket {key} is not claimed by {clean_agent}.",
+                    assignee=ticket.get("assignee"),
+                    retryable=False,
+                )
+            now = utc_now()
+            updated = self.repo.update_ticket_fields(
+                ticket["id"],
+                {"lease_until": lease_until, "updated_at": now},
+                commit=False,
+            )
+            self.repo.insert_event(
+                ticket_id=ticket["id"],
+                event_type=EVENT_TICKET_HEARTBEAT,
+                actor=clean_actor,
+                old_value=ticket.get("lease_until"),
+                new_value=lease_until,
+                metadata={"agent": clean_agent, "lease_until": lease_until},
                 created_at=now,
                 commit=False,
             )
@@ -428,7 +501,7 @@ class TicketService:
         agent: Optional[str] = None,
         actor: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Release a claimed ticket, clearing assignee and moving doing -> ready."""
+        """Release a claimed ticket, clearing assignee and lease and moving doing -> ready."""
         key = require_non_empty(ticket_key, "ticket_key")
         clean_agent = agent.strip() if agent and agent.strip() else None
         clean_actor = actor.strip() if actor and actor.strip() else clean_agent
@@ -458,6 +531,7 @@ class TicketService:
                 ticket["id"],
                 {
                     "assignee": None,
+                    "lease_until": None,
                     "status": new_status,
                     "updated_at": now,
                 },
@@ -671,26 +745,137 @@ class TicketService:
             "nodes": [root_node],
         }
 
+    def add_label(
+        self, ticket_key: str, name: str, actor: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Attach a label to a ticket and record label.added if newly attached."""
+        ticket = self._require_ticket(ticket_key)
+        clean_name = require_non_empty(name, "label")
+        added = self.repo.add_label(ticket["id"], clean_name)
+        if added:
+            self.repo.insert_event(
+                ticket_id=ticket["id"],
+                event_type=EVENT_LABEL_ADDED,
+                actor=actor.strip() if actor and actor.strip() else None,
+                new_value=clean_name,
+            )
+        return {
+            "ticket": {"key": ticket["key"]},
+            "label": clean_name,
+            "added": added,
+            "labels": self.repo.list_labels(ticket["id"]),
+        }
+
+    def remove_label(
+        self, ticket_key: str, name: str, actor: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Detach a label from a ticket and record label.removed."""
+        ticket = self._require_ticket(ticket_key)
+        clean_name = require_non_empty(name, "label")
+        removed = self.repo.remove_label(ticket["id"], clean_name)
+        if not removed:
+            raise NotFoundError(
+                f"Label '{clean_name}' not found on ticket {ticket['key']}.",
+                retryable=False,
+            )
+        self.repo.insert_event(
+            ticket_id=ticket["id"],
+            event_type=EVENT_LABEL_REMOVED,
+            actor=actor.strip() if actor and actor.strip() else None,
+            old_value=clean_name,
+        )
+        return {
+            "ticket": {"key": ticket["key"]},
+            "label": clean_name,
+            "removed": True,
+            "labels": self.repo.list_labels(ticket["id"]),
+        }
+
+    def list_labels(self, ticket_key: Optional[str] = None) -> Dict[str, Any]:
+        """List labels for one ticket or all labels across the database."""
+        if ticket_key is not None:
+            ticket = self._require_ticket(ticket_key)
+            return {
+                "ticket": {"key": ticket["key"]},
+                "labels": self.repo.list_labels(ticket["id"]),
+            }
+        return {"labels": self.repo.list_labels(None)}
+
+    def add_artifact(
+        self,
+        ticket_key: str,
+        path: str,
+        kind: Optional[str] = None,
+        description: Optional[str] = None,
+        actor: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Attach an artifact reference to a ticket."""
+        ticket = self._require_ticket(ticket_key)
+        clean_path = require_non_empty(path, "path")
+        clean_actor = actor.strip() if actor and actor.strip() else None
+        artifact = self.repo.add_artifact(
+            ticket_id=ticket["id"],
+            path=clean_path,
+            kind=kind,
+            description=description,
+            created_by=clean_actor,
+        )
+        self.repo.insert_event(
+            ticket_id=ticket["id"],
+            event_type=EVENT_ARTIFACT_ADDED,
+            actor=clean_actor,
+            new_value=clean_path,
+            metadata={"artifact_id": artifact["id"], "kind": kind},
+        )
+        return artifact
+
+    def list_artifacts(self, ticket_key: str) -> Dict[str, Any]:
+        """List artifacts attached to a ticket."""
+        ticket = self._require_ticket(ticket_key)
+        return {
+            "ticket": {"key": ticket["key"]},
+            "artifacts": self.repo.list_artifacts(ticket["id"]),
+        }
+
+    def remove_artifact(
+        self, ticket_key: str, artifact_id: int, actor: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Remove an artifact from a ticket."""
+        ticket = self._require_ticket(ticket_key)
+        removed = self.repo.remove_artifact(ticket["id"], artifact_id)
+        if not removed:
+            raise NotFoundError(
+                f"Artifact {artifact_id} not found on ticket {ticket['key']}.",
+                retryable=False,
+            )
+        self.repo.insert_event(
+            ticket_id=ticket["id"],
+            event_type=EVENT_ARTIFACT_REMOVED,
+            actor=actor.strip() if actor and actor.strip() else None,
+            old_value=str(artifact_id),
+        )
+        return {"ticket": {"key": ticket["key"]}, "artifact_id": artifact_id, "removed": True}
+
     def export_data(self) -> Dict[str, Any]:
         """Export a portable JSON-serializable snapshot of the database."""
         snapshot = self.repo.export_snapshot()
         return {
-            "format_version": 1,
+            "format_version": 2,
             "schema_version": SCHEMA_VERSION,
             "exported_at": utc_now(),
             **snapshot,
         }
 
     def import_data(self, snapshot: Any) -> Dict[str, Any]:
-        """Validate and atomically import a portable JSON snapshot."""
+        """Validate and atomically import a portable JSON snapshot (format v1 or v2)."""
         if not isinstance(snapshot, dict):
             raise ValidationError("Import payload must be a JSON object.", retryable=False)
 
         fmt_version = snapshot.get("format_version")
-        if fmt_version != 1:
+        if fmt_version not in (1, 2):
             raise ValidationError(
                 f"Unsupported export format_version: {fmt_version}",
-                allowed_values=[1],
+                allowed_values=[1, 2],
                 retryable=False,
             )
 
@@ -698,12 +883,14 @@ class TicketService:
         comments = snapshot.get("comments", [])
         events = snapshot.get("events", [])
         dependencies = snapshot.get("dependencies", [])
+        artifacts = snapshot.get("artifacts", [])
 
         for field_name, field_value in (
             ("tickets", tickets),
             ("comments", comments),
             ("events", events),
             ("dependencies", dependencies),
+            ("artifacts", artifacts),
         ):
             if not isinstance(field_value, list):
                 raise ValidationError(
@@ -734,6 +921,12 @@ class TicketService:
             validate_enum(status, STATUSES, "status")
             validate_enum(priority, PRIORITIES, "priority")
             validate_enum(ticket_type, TICKET_TYPES, "type")
+            raw_labels = item.get("labels") or []
+            if not isinstance(raw_labels, list):
+                raise ValidationError(f"tickets[{idx}].labels must be a list.", retryable=False)
+            normalized_labels = [
+                require_non_empty(lb, f"tickets[{idx}].labels") for lb in raw_labels
+            ]
             normalized_tickets.append(
                 {
                     "key": key,
@@ -744,6 +937,8 @@ class TicketService:
                     "type": ticket_type,
                     "assignee": item.get("assignee"),
                     "resolution": item.get("resolution"),
+                    "lease_until": item.get("lease_until"),
+                    "labels": normalized_labels,
                     "created_at": item.get("created_at") or now,
                     "updated_at": item.get("updated_at") or item.get("created_at") or now,
                     "closed_at": item.get("closed_at"),
@@ -840,12 +1035,34 @@ class TicketService:
                 }
             )
 
+        normalized_artifacts: List[Dict[str, Any]] = []
+        for idx, artifact in enumerate(artifacts):
+            if not isinstance(artifact, dict):
+                raise ValidationError(f"Artifact entry {idx} must be an object.", retryable=False)
+            tkey = require_non_empty(artifact.get("ticket_key"), f"artifacts[{idx}].ticket_key")
+            if tkey not in seen_keys:
+                raise ValidationError(
+                    f"Artifact references missing ticket key: {tkey}",
+                    retryable=False,
+                )
+            normalized_artifacts.append(
+                {
+                    "ticket_key": tkey,
+                    "path": artifact.get("path"),
+                    "kind": artifact.get("kind"),
+                    "description": artifact.get("description"),
+                    "created_at": artifact.get("created_at") or now,
+                    "created_by": artifact.get("created_by"),
+                }
+            )
+
         try:
             counts = self.repo.import_snapshot(
                 normalized_tickets,
                 normalized_comments,
                 normalized_events,
                 normalized_deps,
+                normalized_artifacts,
             )
         except sqlite3.IntegrityError as exc:
             raise DatabaseError(f"Import violated database constraint: {exc}") from exc

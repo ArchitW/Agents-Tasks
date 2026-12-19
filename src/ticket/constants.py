@@ -3,7 +3,7 @@
 TOOL_NAME = "ticket"
 VERSION = "0.1.0"
 MANIFEST_VERSION = 1
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DESCRIPTION = "Opinionated dependency-aware CLI ticket system for agents"
 
 DEFAULT_DB_DIR = ".tickets"
@@ -50,6 +50,13 @@ EVENT_TICKET_REOPENED = "ticket.reopened"
 EVENT_COMMENT_ADDED = "comment.added"
 EVENT_DEPENDENCY_ADDED = "dependency.added"
 EVENT_DEPENDENCY_REMOVED = "dependency.removed"
+EVENT_LABEL_ADDED = "label.added"
+EVENT_LABEL_REMOVED = "label.removed"
+EVENT_ARTIFACT_ADDED = "artifact.added"
+EVENT_ARTIFACT_REMOVED = "artifact.removed"
+EVENT_TICKET_HEARTBEAT = "ticket.heartbeat"
+
+DEFAULT_LEASE_DURATION = "30m"
 
 # Exit codes
 EXIT_SUCCESS = 0
